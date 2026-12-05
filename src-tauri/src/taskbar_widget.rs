@@ -65,7 +65,7 @@ mod win_impl {
         CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_HAND, MF_SEPARATOR, MF_STRING, MSG,
         SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_RETURNCMD, ULW_ALPHA, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_MOUSELEAVE, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+        WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
         WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
@@ -643,17 +643,6 @@ mod win_impl {
                     let mut h = shared.hovered.lock().unwrap();
                     if !*h {
                         *h = true;
-                        drop(h);
-                        paint_and_position(hwnd);
-                    }
-                }
-                LRESULT(0)
-            }
-            WM_MOUSELEAVE => {
-                if let Some(shared) = WIDGET_GLOBAL.get() {
-                    let mut h = shared.hovered.lock().unwrap();
-                    if *h {
-                        *h = false;
                         drop(h);
                         paint_and_position(hwnd);
                     }
