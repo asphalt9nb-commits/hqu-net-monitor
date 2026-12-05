@@ -343,6 +343,32 @@ impl AppController {
                     }
                 });
             },
+            |app_handle, cap, cookie_header, auto_close| {
+                tauri::async_runtime::spawn(async move {
+                    let controller = app_handle.state::<Arc<AppController>>();
+                    let custom_rules = {
+                        let mut st = controller.inner.lock().unwrap();
+                        if !cookie_header.trim().is_empty() {
+                            st.cookie_header = cookie_header.clone();
+                        }
+                        st.last_raw_url = Some(cap.url.clone());
+                        st.last_raw_html = Some(cap.body.clone());
+                        st.config.custom_rules.clone()
+                    };
+
+                    if is_login_or_expired_page(&cap.body, &cap.url) {
+                        return;
+                    }
+
+                    if let Some(snap) = parse_sam_response(&cap.body, &cap.url, &custom_rules) {
+                        controller.apply_fresh_snapshot(&app_handle, snap, cap.url);
+                        if auto_close {
+                            login_window::close_sam_login_window(&app_handle);
+                            tray::show_popup_near(&app_handle, None);
+                        }
+                    }
+                });
+            },
         )
     }
 }
@@ -377,7 +403,7 @@ fn update_config(
 ) -> Result<AppStatePayload, String> {
     config.refresh_interval_minutes = config.refresh_interval_minutes.clamp(1, 120);
     if config.portal_url.trim().is_empty() {
-        config.portal_url = "http://sam.hqu.edu.cn/selfservice/".to_string();
+        config.portal_url = "http://sam.hqu.edu.cn".to_string();
     }
 
     let autostart_changed = {
@@ -441,22 +467,29 @@ async fn diagnose_current_page(
     app: AppHandle,
     controller: State<'_, Arc<AppController>>,
 ) -> Result<DiagnosticResult, String> {
-    // Prefer live cookies + URL from an open login window if available
-    let (target_url, cookie_header, portal_url, custom_rules, cached_html) = {
+    // If the login window is open, ask our same-origin iframe walker to emit a fresh snapshot first
+    if login_window::trigger_force_capture(&app) {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+    }
+
+    let (target_url, cookie_header, portal_url, custom_rules, captured) = {
         let st = controller.inner.lock().unwrap();
         let open_info = login_window::read_open_login_window_cookies(&app);
-        let (url, cookies) = match open_info {
-            Some((u, c)) if !c.is_empty() => (u, c),
-            _ => (
-                st.config
-                    .flow_page_url
-                    .clone()
-                    .unwrap_or_else(|| st.config.portal_url.clone()),
-                st.cookie_header.clone(),
-            ),
+        let cookies = match &open_info {
+            Some((_, c)) if !c.is_empty() => c.clone(),
+            _ => st.cookie_header.clone(),
         };
+        // Prefer user-selected flow_page_url over the outer /selfservice/ shell
+        let target = st
+            .config
+            .flow_page_url
+            .clone()
+            .or_else(|| st.last_raw_url.clone())
+            .or_else(|| open_info.map(|(u, _)| u))
+            .unwrap_or_else(|| st.config.portal_url.clone());
+
         (
-            url,
+            target,
             cookies,
             st.config.portal_url.clone(),
             st.config.custom_rules.clone(),
@@ -464,14 +497,25 @@ async fn diagnose_current_page(
         )
     };
 
+    // If we have a captured inner-iframe or XHR body, diagnose it directly first!
+    if let Some((ref cap_url, ref cap_body)) = captured {
+        let is_outer_shell = cap_body.contains("shandiantu") && !cap_body.contains("剩余");
+        if !is_outer_shell && !cap_body.trim().is_empty() {
+            let diag = diagnose_sam_page(cap_body, cap_url, &custom_rules);
+            if let Some(ref snap) = diag.parsed {
+                controller.apply_fresh_snapshot(&app, snap.clone(), cap_url.clone());
+            }
+            return Ok(diag);
+        }
+    }
+
     if cookie_header.trim().is_empty() {
-        if let Some((u, h)) = cached_html {
+        if let Some((u, h)) = captured {
             return Ok(diagnose_sam_page(&h, &u, &custom_rules));
         }
         return Err("当前尚无有效会话 Cookie，请先点击「打开 SAM 登录窗」完成登录再诊断。".to_string());
     }
 
-    // Attempt direct fetch to get raw HTML for diagnostics
     match controller
         .http_client
         .fetch_traffic(&target_url, &portal_url, &cookie_header, &custom_rules)

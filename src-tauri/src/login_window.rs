@@ -1,14 +1,28 @@
 use crate::dpapi::SavedCredentials;
+use serde::Deserialize;
 use std::time::Duration;
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
 
 pub const LOGIN_WINDOW_LABEL: &str = "sam-login";
+const CAPTURE_PREFIX: &str = "__HQU_CAPTURE__:";
 
-/// Build a safe initialization script that ONLY pre-fills saved username/password on login forms
-/// and focuses the CAPTCHA input box for manual human entry. It never reads or solves CAPTCHAs.
-fn build_autofill_script(creds: Option<&SavedCredentials>) -> String {
+#[derive(Debug, Clone, Deserialize)]
+pub struct CapturedFramePayload {
+    pub kind: String, // "dom" | "xhr"
+    pub url: String,
+    pub body: String,
+}
+
+/// Build an initialization script for the SAM portal window that:
+/// 1. Pre-fills DPAPI-saved username/password inside top or same-origin iframe login forms
+///    and focuses the CAPTCHA box for manual human entry (never reads/solves CAPTCHAs).
+/// 2. After login succeeds and lands on HQU SAM+'s icon home screen, automatically clicks
+///    "我的套餐" once so the user does not need an extra click.
+/// 3. Passively captures the real inner iframe URL, rendered text, and traffic XHR/fetch
+///    responses (same-origin) and delivers them cleanly to Rust via `on_document_title_changed`.
+fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: bool) -> String {
     let (user_json, pass_json) = match creds {
         Some(c) => (
             serde_json::to_string(&c.username).unwrap_or_else(|_| "\"\"".to_string()),
@@ -20,12 +34,20 @@ fn build_autofill_script(creds: Option<&SavedCredentials>) -> String {
     format!(
         r#"
 (function() {{
+  if (window !== window.top) return;
   const savedUser = {user_json};
   const savedPass = {pass_json};
+  const autoClickMyPkg = {auto_click};
+  const CAPTURE_PREFIX = "{capture_prefix}";
+
+  let clickedMyPkg = false;
+  let lastSentSig = "";
+  let emitSeq = 0;
 
   function setInputValue(el, val) {{
     if (!el || !val) return;
-    const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+    const win = el.ownerDocument && el.ownerDocument.defaultView || window;
+    const proto = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value');
     if (proto && proto.set) {{
       proto.set.call(el, val);
     }} else {{
@@ -35,51 +57,191 @@ fn build_autofill_script(creds: Option<&SavedCredentials>) -> String {
     el.dispatchEvent(new Event('change', {{ bubbles: true }}));
   }}
 
-  function tryAutofill() {{
-    const pwd = document.querySelector('input[type="password"]');
-    if (!pwd) return;
+  function collectSameOriginDocs(rootWin, out) {{
+    try {{
+      const doc = rootWin.document;
+      if (doc) out.push(doc);
+      const frames = doc ? doc.querySelectorAll('iframe, frame') : [];
+      for (const fr of frames) {{
+        try {{
+          if (fr.contentWindow && fr.contentDocument) {{
+            collectSameOriginDocs(fr.contentWindow, out);
+          }}
+        }} catch (_e) {{}}
+      }}
+    }} catch (_e) {{}}
+    return out;
+  }}
 
-    if (savedUser) {{
-      const userCandidates = [
-        'input[name*="user" i]',
-        'input[name*="account" i]',
-        'input[name*="name" i]',
-        'input[id*="user" i]',
-        'input[id*="account" i]',
-        'input[type="text"]'
-      ];
-      for (const sel of userCandidates) {{
-        const el = document.querySelector(sel);
-        if (el && el !== pwd && !/code|captcha|verify/i.test((el.name || '') + (el.id || ''))) {{
-          if (!el.value) setInputValue(el, savedUser);
-          break;
+  function emitCapture(kind, url, body) {{
+    if (!url || !body) return;
+    const trimmed = String(body).slice(0, 14000);
+    const sig = kind + "|" + url + "|" + trimmed.length + "|" + trimmed.slice(0, 120);
+    if (sig === lastSentSig) return;
+    lastSentSig = sig;
+    emitSeq++;
+    try {{
+      const payload = JSON.stringify({{ kind, url, body: trimmed, seq: emitSeq }});
+      document.title = CAPTURE_PREFIX + payload;
+    }} catch (_e) {{}}
+  }}
+
+  function hookNetwork(win) {{
+    try {{
+      if (!win || win.__hquNetHooked) return;
+      win.__hquNetHooked = true;
+
+      const isInteresting = (text, url) => {{
+        if (!text || text.length < 15 || text.length > 200000) return false;
+        const lower = (url || "").toLowerCase();
+        if (/\.(css|js|png|jpg|jpeg|gif|ico|woff|svg)(\?|$)/.test(lower)) return false;
+        return /剩余流量|已用流量|套餐流量|可用流量|计费周期|当前套餐|remainFlow|usedFlow|totalFlow|surplusFlow|packageName|flow/i.test(text);
+      }};
+
+      // Hook XMLHttpRequest
+      const origOpen = win.XMLHttpRequest.prototype.open;
+      const origSend = win.XMLHttpRequest.prototype.send;
+      win.XMLHttpRequest.prototype.open = function(method, url) {{
+        this.__hquUrl = url;
+        return origOpen.apply(this, arguments);
+      }};
+      win.XMLHttpRequest.prototype.send = function() {{
+        this.addEventListener('load', function() {{
+          try {{
+            const respUrl = this.responseURL || (new URL(this.__hquUrl || "", win.location.href)).href;
+            const txt = typeof this.responseText === 'string' ? this.responseText : '';
+            if (isInteresting(txt, respUrl)) {{
+              emitCapture('xhr', respUrl, txt);
+            }}
+          }} catch (_e) {{}}
+        }});
+        return origSend.apply(this, arguments);
+      }};
+
+      // Hook fetch
+      if (typeof win.fetch === 'function') {{
+        const origFetch = win.fetch.bind(win);
+        win.fetch = function(input, init) {{
+          return origFetch(input, init).then((resp) => {{
+            try {{
+              const clone = resp.clone();
+              const respUrl = resp.url || (typeof input === 'string' ? new URL(input, win.location.href).href : win.location.href);
+              clone.text().then((txt) => {{
+                if (isInteresting(txt, respUrl)) {{
+                  emitCapture('xhr', respUrl, txt);
+                }}
+              }}).catch(() => {{}});
+            }} catch (_e) {{}}
+            return resp;
+          }});
+        }};
+      }}
+    }} catch (_e) {{}}
+  }}
+
+  function tryAutofillDoc(doc) {{
+    const pwd = doc.querySelector('input[type="password"]');
+    if (!pwd) return false;
+
+    if (!doc.__hquAutofilled) {{
+      doc.__hquAutofilled = true;
+      if (savedUser) {{
+        const userCandidates = [
+          'input[name*="user" i]',
+          'input[name*="account" i]',
+          'input[name*="name" i]',
+          'input[id*="user" i]',
+          'input[id*="account" i]',
+          'input[type="text"]'
+        ];
+        for (const sel of userCandidates) {{
+          const el = doc.querySelector(sel);
+          if (el && el !== pwd && !/code|captcha|verify/i.test((el.name || '') + (el.id || ''))) {{
+            if (!el.value) setInputValue(el, savedUser);
+            break;
+          }}
+        }}
+      }}
+      if (savedPass && !pwd.value) {{
+        setInputValue(pwd, savedPass);
+      }}
+      const captchaInput = doc.querySelector(
+        'input[name*="code" i], input[id*="code" i], input[name*="captcha" i], input[id*="captcha" i], input[placeholder*="验证码"]'
+      );
+      if (captchaInput && savedUser && savedPass) {{
+        setTimeout(() => {{ try {{ captchaInput.focus(); }} catch (_e) {{}} }}, 180);
+      }}
+    }}
+    return true;
+  }}
+
+  function tryClickMyPackage(docs) {{
+    if (!autoClickMyPkg || clickedMyPkg) return;
+    for (const doc of docs) {{
+      const all = doc.querySelectorAll('a, button, li, div, span, p, td');
+      for (const el of all) {{
+        const txt = (el.textContent || '').trim();
+        if (txt === '我的套餐') {{
+          const target = el.closest('a, button, li, [onclick], td') || el.parentElement || el;
+          clickedMyPkg = true;
+          try {{
+            target.click();
+            if (target !== el) el.click();
+          }} catch (_e) {{}}
+          return;
         }}
       }}
     }}
+  }}
 
-    if (savedPass && !pwd.value) {{
-      setInputValue(pwd, savedPass);
+  function scanFrames(force) {{
+    const docs = collectSameOriginDocs(window, []);
+    let hasLoginForm = false;
+
+    for (const doc of docs) {{
+      if (doc.defaultView) hookNetwork(doc.defaultView);
+      if (tryAutofillDoc(doc)) hasLoginForm = true;
     }}
 
-    // Move focus directly to CAPTCHA input so the user can type it manually and hit Enter
-    const captchaInput = document.querySelector(
-      'input[name*="code" i], input[id*="code" i], input[name*="captcha" i], input[id*="captcha" i], input[placeholder*="验证码"]'
-    );
-    if (captchaInput && savedUser && savedPass) {{
-      setTimeout(() => captchaInput.focus(), 180);
+    if (hasLoginForm) return;
+
+    // Auto-click "我的套餐" once we land on the post-login icon menu
+    tryClickMyPackage(docs);
+
+    // Prefer inner iframe documents over the outer /selfservice/ shell
+    const ordered = docs.length > 1 ? docs.slice(1).concat([docs[0]]) : docs;
+    for (const doc of ordered) {{
+      try {{
+        const href = doc.defaultView ? doc.defaultView.location.href : '';
+        if (!href || href === 'about:blank') continue;
+        const bodyText = doc.body ? (doc.body.innerText || '').trim() : '';
+        if (!bodyText || bodyText.length < 10) continue;
+
+        const isHomeMenu = bodyText.includes('网络虽美') && bodyText.includes('我的套餐') && !bodyText.includes('剩余');
+        if (!force && isHomeMenu) continue;
+
+        const hasFlowSignals = /剩余|已用|流量|套餐|余额|周期|GB|MB/i.test(bodyText);
+        if (force || hasFlowSignals) {{
+          if (force) lastSentSig = "";
+          emitCapture('dom', href, bodyText);
+          return;
+        }}
+      }} catch (_e) {{}}
     }}
   }}
 
-  if (document.readyState === 'loading') {{
-    document.addEventListener('DOMContentLoaded', tryAutofill);
-  }} else {{
-    tryAutofill();
-  }}
-  window.addEventListener('load', tryAutofill);
+  window.__hquForceCapture = function() {{
+    scanFrames(true);
+  }};
+
+  setInterval(() => scanFrames(false), 900);
+  window.addEventListener('load', () => setTimeout(() => scanFrames(false), 300));
 }})();
 "#,
         user_json = user_json,
-        pass_json = pass_json
+        pass_json = pass_json,
+        auto_click = if auto_click_pkg { "true" } else { "false" },
+        capture_prefix = CAPTURE_PREFIX,
     )
 }
 
@@ -93,22 +255,21 @@ pub fn format_cookies_header(cookies: &[tauri::webview::Cookie<'_>]) -> String {
 
 /// Open (or focus) the embedded WebView2 manual login window for `sam.hqu.edu.cn`.
 ///
-/// IMPORTANT on Windows:
-/// 1. `WebviewWindowBuilder::build()` MUST run off the main UI thread (not inside a sync command),
-///    otherwise WebView2 COM initialization deadlocks and leaves the window blank white.
-/// 2. Using a dedicated `data_directory` allows passing `--proxy-bypass-list` safely without
-///    conflicting with the `main` window's WebView2 environment (avoids `ERROR_INVALID_STATE`).
-pub fn open_sam_login_window<F>(
+/// Uses a background thread to create the WebView2 controller safely on Windows without STA deadlock,
+/// a dedicated `data_directory` with `--proxy-bypass-list`, and `on_document_title_changed` to receive
+/// same-origin inner-iframe URLs, rendered DOM text, and XHR traffic payloads cleanly.
+pub fn open_sam_login_window<FPage, FCap>(
     app: &AppHandle,
     portal_url: &str,
     creds: Option<SavedCredentials>,
     auto_close_on_success: bool,
-    on_page_loaded: F,
+    on_page_loaded: FPage,
+    on_captured: FCap,
 ) -> Result<(), String>
 where
-    F: Fn(AppHandle, String, String, bool) + Send + Sync + 'static,
+    FPage: Fn(AppHandle, String, String, bool) + Send + Sync + 'static,
+    FCap: Fn(AppHandle, CapturedFramePayload, String, bool) + Send + Sync + 'static,
 {
-    // Hide the always-on-top dashboard popup so it does not cover the login window
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.hide();
     }
@@ -123,9 +284,10 @@ where
     let parsed_url = Url::parse(portal_url)
         .map_err(|e| format!("自助服务网址格式无效 ({}): {}", portal_url, e))?;
 
-    let init_script = build_autofill_script(creds.as_ref());
+    let init_script = build_sam_helper_script(creds.as_ref(), auto_close_on_success);
     let app_for_thread = app.clone();
     let on_page_loaded = std::sync::Arc::new(on_page_loaded);
+    let on_captured = std::sync::Arc::new(on_captured);
     let webview_data_dir = app
         .path()
         .app_data_dir()
@@ -134,7 +296,8 @@ where
     let _ = std::fs::create_dir_all(&webview_data_dir);
 
     std::thread::spawn(move || {
-        let app_for_cb = app_for_thread.clone();
+        let app_for_load = app_for_thread.clone();
+        let app_for_title = app_for_thread.clone();
         let initial_title = format!("正在加载 {} ...", parsed_url);
         let ready_title = if auto_close_on_success {
             "登录华大校园网自助服务 — 请手动输入验证码"
@@ -148,13 +311,12 @@ where
             WebviewUrl::External(parsed_url),
         )
         .title(&initial_title)
-        .inner_size(920.0, 660.0)
+        .inner_size(940.0, 680.0)
         .center()
         .resizable(true)
         .data_directory(webview_data_dir)
         .initialization_script(&init_script);
 
-        // Bypass local HTTP proxy tools (e.g. Clash/v2rayN) for HQU campus intranet hosts
         #[cfg(target_os = "windows")]
         {
             builder = builder.additional_browser_args(
@@ -172,8 +334,7 @@ where
                     let loaded_url = payload.url().clone();
                     let _ = window.set_title(&ready_title_owned);
 
-                    // Extract cookies asynchronously after a brief settle delay so we never block WebView2 STA
-                    let ah = app_for_cb.clone();
+                    let ah = app_for_load.clone();
                     let cb = on_page_loaded.clone();
                     tauri::async_runtime::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(350)).await;
@@ -193,6 +354,29 @@ where
                     });
                 }
             })
+            .on_document_title_changed(move |_window, title| {
+                let Some(json_str) = title.strip_prefix(CAPTURE_PREFIX) else {
+                    return;
+                };
+                let Ok(cap) = serde_json::from_str::<CapturedFramePayload>(json_str) else {
+                    return;
+                };
+                let ah = app_for_title.clone();
+                let cb = on_captured.clone();
+                tauri::async_runtime::spawn(async move {
+                    let Some(win) = ah.get_webview_window(LOGIN_WINDOW_LABEL) else {
+                        return;
+                    };
+                    let cookie_url = Url::parse(&cap.url)
+                        .ok()
+                        .or_else(|| win.url().ok());
+                    let cookie_header = cookie_url
+                        .and_then(|u| win.cookies_for_url(u).ok())
+                        .map(|list| format_cookies_header(&list))
+                        .unwrap_or_default();
+                    cb(ah, cap, cookie_header, auto_close_on_success);
+                });
+            })
             .build();
 
         if let Ok(win) = build_res {
@@ -201,6 +385,16 @@ where
     });
 
     Ok(())
+}
+
+/// Ask an already-open SAM login window to immediately emit its current inner-iframe DOM snapshot.
+pub fn trigger_force_capture(app: &AppHandle) -> bool {
+    if let Some(win) = app.get_webview_window(LOGIN_WINDOW_LABEL) {
+        let _ = win.eval("window.__hquForceCapture && window.__hquForceCapture()");
+        true
+    } else {
+        false
+    }
 }
 
 /// Extract current URL and Cookie header from an already-open SAM login window (for calibration/diagnostics).

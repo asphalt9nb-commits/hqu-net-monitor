@@ -37,6 +37,13 @@ pub fn extract_flow_mb(text: &str, default_unit: Option<&str>) -> Option<f64> {
 
 /// Extract currency amount in yuan from text such as "¥28.50", "28.50 元", "28.5".
 pub fn extract_balance_yuan(text: &str) -> Option<f64> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("gb") || lower.contains("mb") || lower.contains("kb") {
+        return None;
+    }
+    if Regex::new(r"20\d{2}[-/年.]\d{1,2}").ok()?.is_match(text) {
+        return None;
+    }
     let cleaned = text.replace(',', "").replace('，', "");
     let re = Regex::new(r"(-?\d+(?:\.\d{1,2})?)").ok()?;
     let caps = re.captures(&cleaned)?;
@@ -321,16 +328,73 @@ fn extract_kv_pairs(html: &str) -> Vec<(String, String)> {
         }
     }
 
-    // Strategy 4: <li>, <p>, <div> leaf-ish elements with "Label: Value"
+    // Strategy 4: <li>, <p>, <div>, <span> leaf-ish elements with "Label: Value"
     if let Ok(sel) = Selector::parse("li, p, div, span") {
         for el in doc.select(&sel) {
-            // Only consider relatively short text blocks to avoid whole-page strings
             let text = normalize_whitespace(&el.text().collect::<Vec<_>>().join(" "));
             if text.chars().count() >= 3 && text.chars().count() <= 80 {
                 if let Some((k, v)) = split_colon_pair(&text) {
                     pairs.push((k, v));
                 }
             }
+        }
+    }
+
+    // Strategy 5: Line-based adjacent pairs for modern Ruijie SAM+ card UIs
+    // Handles both "剩余流量\n42.35 GB" (label above value) and "42.35 GB\n剩余流量" (value above label),
+    // as well as plain innerText captures sent from same-origin iframes.
+    let raw_lines: Vec<String> = html
+        .lines()
+        .map(|l| normalize_whitespace(l))
+        .filter(|l| !l.is_empty() && l.chars().count() <= 80)
+        .collect();
+
+    let label_hints = [
+        "流量", "套餐", "余额", "周期", "到期", "截止", "学号", "用户名", "账号", "状态",
+    ];
+    let looks_like_label = |s: &str| -> bool {
+        s.chars().count() <= 24
+            && label_hints.iter().any(|h| s.contains(h))
+            && !s.chars().any(|c| c.is_ascii_digit())
+            && !s.contains('{')
+            && !s.contains(';')
+    };
+    let looks_like_value = |s: &str| -> bool {
+        s.chars().any(|c| c.is_ascii_digit())
+            || s.contains("套餐")
+            || s.contains("在线")
+            || s.contains("正常")
+    };
+
+    let mut used_value = vec![false; raw_lines.len()];
+    for i in 0..raw_lines.len() {
+        let line = &raw_lines[i];
+        if let Some((k, v)) = split_colon_pair(line) {
+            pairs.push((k, v));
+            continue;
+        }
+        if !looks_like_label(line) {
+            continue;
+        }
+
+        let prev_is_free_val = i > 0
+            && !used_value[i - 1]
+            && !looks_like_label(&raw_lines[i - 1])
+            && looks_like_value(&raw_lines[i - 1]);
+        let next_is_free_val = i + 1 < raw_lines.len()
+            && !used_value[i + 1]
+            && !looks_like_label(&raw_lines[i + 1])
+            && looks_like_value(&raw_lines[i + 1]);
+        let next_belongs_to_following_label =
+            i + 2 < raw_lines.len() && looks_like_label(&raw_lines[i + 2]);
+
+        let key = line.trim_end_matches(&[':', '：', ' '][..]).to_string();
+        if prev_is_free_val && (!next_is_free_val || next_belongs_to_following_label) {
+            used_value[i - 1] = true;
+            pairs.push((key, raw_lines[i - 1].clone()));
+        } else if next_is_free_val {
+            used_value[i + 1] = true;
+            pairs.push((key, raw_lines[i + 1].clone()));
         }
     }
 
@@ -421,10 +485,14 @@ fn parse_json_payload(body: &str, source_url: &str, today: NaiveDate) -> Option<
     let rem = find_any(&[
         "remainingFlow",
         "remainFlow",
+        "surplusFlow",
         "leftFlow",
         "remaining_flow",
         "flowLeft",
         "freeFlowLeft",
+        "remain",
+        "surplus",
+        "flowBalance",
     ])
     .and_then(|s| extract_flow_mb(&s, Some("MB")));
 
@@ -434,6 +502,8 @@ fn parse_json_payload(body: &str, source_url: &str, today: NaiveDate) -> Option<
         "consumeFlow",
         "flowUsed",
         "currentUsedFlow",
+        "useFlow",
+        "used",
     ])
     .and_then(|s| extract_flow_mb(&s, Some("MB")));
 
@@ -441,8 +511,11 @@ fn parse_json_payload(body: &str, source_url: &str, today: NaiveDate) -> Option<
         "totalFlow",
         "total_flow",
         "packageFlow",
+        "packageTotalFlow",
+        "cycleFlow",
         "maxFlow",
         "freeFlow",
+        "total",
     ])
     .and_then(|s| extract_flow_mb(&s, Some("MB")));
 
@@ -457,11 +530,32 @@ fn parse_json_payload(body: &str, source_url: &str, today: NaiveDate) -> Option<
         used_mb,
         total_mb,
         remaining_percent: 0.0,
-        package_name: find_any(&["packageName", "userGroup", "billingName", "serviceName"]),
-        balance_yuan: find_any(&["balance", "accountBalance", "money", "leftMoney"])
-            .and_then(|s| extract_balance_yuan(&s)),
-        cycle_end_date: find_any(&["cycleEnd", "expireDate", "endTime", "nextCycleDate"])
-            .and_then(|s| extract_cycle_end_date(&s)),
+        package_name: find_any(&[
+            "packageName",
+            "userGroup",
+            "billingName",
+            "serviceName",
+            "pkgName",
+        ]),
+        balance_yuan: find_any(&[
+            "balance",
+            "accountBalance",
+            "accountFee",
+            "money",
+            "leftMoney",
+            "fee",
+        ])
+        .and_then(|s| extract_balance_yuan(&s)),
+        cycle_end_date: find_any(&[
+            "cycleEnd",
+            "cycleEndDate",
+            "expireDate",
+            "endTime",
+            "endDate",
+            "nextCycleDate",
+            "billCycle",
+        ])
+        .and_then(|s| extract_cycle_end_date(&s)),
         days_remaining: None,
         daily_budget_mb: None,
         account_name: find_any(&["userName", "account", "userId"]),
@@ -968,5 +1062,35 @@ mod tests {
         assert!(sanitized.contains("[ID/PHONE]"));
         assert!(sanitized.contains("[IP]"));
         assert!(sanitized.contains("[MAC]"));
+    }
+
+    #[test]
+    fn test_parse_sam_plus_card_innertext() {
+        let text = "\
+我的套餐
+学生套餐B（100G）
+42.35 GB
+剩余流量
+57.65 GB
+已用流量
+计费周期
+2026-09-05 至 2026-10-05
+账户余额
+28.50 元
+";
+        let today = NaiveDate::from_ymd_opt(2026, 9, 16).unwrap();
+        let snap = parse_sam_response_on_date(
+            text,
+            "http://sam.hqu.edu.cn/selfservice/module/webcontent/web/package_info.jsf",
+            &CustomParserRules::default(),
+            today,
+        )
+        .expect("should parse value-above-label card innerText");
+
+        assert!((snap.remaining_gb() - 42.35).abs() < 0.01);
+        assert!((snap.used_gb() - 57.65).abs() < 0.01);
+        assert!((snap.total_gb() - 100.0).abs() < 0.01);
+        assert_eq!(snap.balance_yuan, Some(28.5));
+        assert_eq!(snap.cycle_end_date.as_deref(), Some("2026-10-05"));
     }
 }
