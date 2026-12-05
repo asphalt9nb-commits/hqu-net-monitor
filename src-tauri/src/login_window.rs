@@ -175,19 +175,49 @@ fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: boo
     return true;
   }}
 
+  let clickAttempts = 0;
+  let lastClickAt = 0;
+
+  function hasPackageData(docs) {{
+    for (const doc of docs) {{
+      try {{
+        const t = doc.body ? (doc.body.innerText || '') : '';
+        if (t.includes('周期时间范围') || t.includes('总免费量') || t.includes('国际下行流量') || t.includes('套餐剩余天数') || t.includes('剩余流量')) {{
+          return true;
+        }}
+      }} catch (_e) {{}}
+    }}
+    return false;
+  }}
+
   function tryClickMyPackage(docs) {{
-    if (!autoClickMyPkg || clickedMyPkg) return;
+    if (!autoClickMyPkg || clickAttempts >= 5) return;
+    if (hasPackageData(docs)) return;
+    const now = Date.now();
+    if (now - lastClickAt < 1200) return;
+
     for (const doc of docs) {{
       const all = doc.querySelectorAll('a, button, li, div, span, p, td');
       for (const el of all) {{
         const txt = (el.textContent || '').trim();
         if (txt === '我的套餐') {{
-          const target = el.closest('a, button, li, [onclick], td') || el.parentElement || el;
-          clickedMyPkg = true;
-          try {{
-            target.click();
-            if (target !== el) el.click();
-          }} catch (_e) {{}}
+          clickAttempts++;
+          lastClickAt = now;
+          const candidates = new Set();
+          const closest = el.closest('a, button, li, [onclick], td');
+          if (closest) candidates.add(closest);
+          candidates.add(el);
+          if (el.parentElement) {{
+            candidates.add(el.parentElement);
+            // Also click sibling icon/img/a/div inside the same menu tile (e.g. blue circle above label)
+            const siblings = el.parentElement.querySelectorAll('a, img, button, [onclick], div, span, i');
+            for (const sib of siblings) {{
+              if (sib !== el) candidates.add(sib);
+            }}
+          }}
+          for (const target of candidates) {{
+            try {{ target.click(); }} catch (_e) {{}}
+          }}
           return;
         }}
       }}
@@ -205,11 +235,11 @@ fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: boo
 
     if (hasLoginForm) return;
 
-    // Auto-click "我的套餐" once we land on the post-login icon menu
+    // Auto-click "我的套餐" once we land on index_self.jsf home menu
     tryClickMyPackage(docs);
 
-    // Prefer inner iframe documents over the outer /selfservice/ shell
-    const ordered = docs.length > 1 ? docs.slice(1).concat([docs[0]]) : docs;
+    // CRITICAL: Inspect DEEPEST iframes FIRST (e.g. "我的套餐" modal iframe sits inside index_self.jsf!)
+    const ordered = docs.slice().reverse();
     for (const doc of ordered) {{
       try {{
         const href = doc.defaultView ? doc.defaultView.location.href : '';
@@ -217,13 +247,39 @@ fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: boo
         const bodyText = doc.body ? (doc.body.innerText || '').trim() : '';
         if (!bodyText || bodyText.length < 10) continue;
 
-        const isHomeMenu = bodyText.includes('网络虽美') && bodyText.includes('我的套餐') && !bodyText.includes('剩余');
-        if (!force && isHomeMenu) continue;
+        const isOuterShell = bodyText.includes('shandiantu') && !bodyText.includes('套餐流量');
+        const isHomeMenu =
+          (href.includes('index_self') || (bodyText.includes('流量加油包') && bodyText.includes('修改密码'))) &&
+          !bodyText.includes('周期时间范围') &&
+          !bodyText.includes('总免费量') &&
+          !bodyText.includes('国际下行流量') &&
+          !bodyText.includes('剩余流量');
 
-        const hasFlowSignals = /剩余|已用|流量|套餐|余额|周期|GB|MB/i.test(bodyText);
-        if (force || hasFlowSignals) {{
+        if (!force && (isOuterShell || isHomeMenu)) continue;
+
+        const hasStrongPackageSignals =
+          bodyText.includes('周期时间范围') ||
+          bodyText.includes('总免费量') ||
+          bodyText.includes('国际下行流量') ||
+          bodyText.includes('套餐剩余天数') ||
+          bodyText.includes('剩余流量') ||
+          bodyText.includes('已用流量');
+
+        if (force || hasStrongPackageSignals) {{
           if (force) lastSentSig = "";
-          emitCapture('dom', href, bodyText);
+          // Prefer clean table HTML when present so Rust parses exact table cells (e.g. HQU My Package)
+          const tables = doc.querySelectorAll('table');
+          let payloadBody = bodyText;
+          if (tables.length > 0) {{
+            let tableHtml = '';
+            for (const tb of tables) {{
+              tableHtml += tb.outerHTML + '\n';
+            }}
+            if (tableHtml.length > 20 && tableHtml.length <= 13000) {{
+              payloadBody = tableHtml;
+            }}
+          }}
+          emitCapture('dom', href, payloadBody);
           return;
         }}
       }} catch (_e) {{}}

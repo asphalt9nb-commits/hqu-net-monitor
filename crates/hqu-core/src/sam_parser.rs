@@ -18,21 +18,87 @@ pub fn parse_flow_to_mb(value: f64, unit: Option<&str>) -> f64 {
     }
 }
 
-/// Extract a traffic quantity in MB from a raw string such as "42.35 GB", "43,366.4 MB", "100G", "51200".
-/// If no explicit unit is found in `text`, `default_unit` is used (usually "MB" or derived from header).
+/// Extract a traffic quantity in MB from a raw string such as:
+/// - "42.35 GB"
+/// - "43,366.4 MB"
+/// - "130 GB 830.80 MB" (compound units summed together, as used by HQU SAM+)
+/// - "51200" (uses `default_unit`, usually "MB" or derived from column header)
 pub fn extract_flow_mb(text: &str, default_unit: Option<&str>) -> Option<f64> {
     let cleaned = text.replace(',', "").replace('，', "");
-    let re = Regex::new(
-        r"(?i)(-?\d+(?:\.\d+)?)\s*(TB|TiB|GB|GiB|MB|MiB|KB|KiB|Bytes?|T|G|M|K|B|千兆|兆|字节)?",
+    // First try summing all explicit number+unit segments (e.g., "130 GB 830.80 MB")
+    let unit_re = Regex::new(
+        r"(?i)(\d+(?:\.\d+)?)\s*(TB|TiB|GB|GiB|MB|MiB|KB|KiB|Bytes?|千兆|兆|字节|T|G|M|K|B)\b",
     )
     .ok()?;
-    let caps = re.captures(&cleaned)?;
+    let mut sum_mb = 0.0;
+    let mut matched_any = false;
+    for caps in unit_re.captures_iter(&cleaned) {
+        if let Ok(num) = caps[1].parse::<f64>() {
+            if num.is_finite() && num >= 0.0 {
+                sum_mb += parse_flow_to_mb(num, Some(&caps[2]));
+                matched_any = true;
+            }
+        }
+    }
+    if matched_any {
+        return Some(sum_mb);
+    }
+
+    // Fallback: unitless number (e.g., inside a column titled "已用流量(MB)")
+    let bare_re = Regex::new(r"(\d+(?:\.\d+)?)").ok()?;
+    let caps = bare_re.captures(&cleaned)?;
     let num: f64 = caps.get(1)?.as_str().parse().ok()?;
     if !num.is_finite() || num < 0.0 {
         return None;
     }
-    let unit = caps.get(2).map(|m| m.as_str()).or(default_unit);
-    Some(parse_flow_to_mb(num, unit))
+    Some(parse_flow_to_mb(num, default_unit))
+}
+
+/// Extract a `(used_mb, total_mb)` pair from slash-delimited traffic strings such as HQU SAM+'s:
+/// `"国际下行流量:130 GB 830.80 MB /200 GB 0.00 MB"` or `"57.65 GB / 100 GB"`.
+pub fn extract_used_over_total_mb(text: &str) -> Option<(f64, f64)> {
+    // Reject pricing expressions like "0.50元/1GB"
+    let slash_idx = text.find('/')?;
+    let left_raw = &text[..slash_idx];
+    let right_raw = &text[slash_idx + 1..];
+    if left_raw.contains('元') || right_raw.contains('元') {
+        return None;
+    }
+    // Strip optional prefix before colon (e.g., "国际下行流量:")
+    let left = match left_raw.rfind('：').or_else(|| left_raw.rfind(':')) {
+        Some(idx) => {
+            let sep_len = if left_raw[idx..].starts_with('：') {
+                '：'.len_utf8()
+            } else {
+                1
+            };
+            &left_raw[idx + sep_len..]
+        }
+        None => left_raw,
+    };
+
+    // Both sides must explicitly contain a traffic unit so we don't match dates like "2026/12"
+    let has_unit = |s: &str| {
+        let u = s.to_ascii_uppercase();
+        u.contains("GB")
+            || u.contains("MB")
+            || u.contains("KB")
+            || u.contains("TB")
+            || u.contains('G')
+            || u.contains('M')
+            || s.contains('兆')
+    };
+    if !has_unit(left) || !has_unit(right_raw) {
+        return None;
+    }
+
+    let used_mb = extract_flow_mb(left, None)?;
+    let total_mb = extract_flow_mb(right_raw, None)?;
+    if total_mb > 0.0 {
+        Some((used_mb, total_mb))
+    } else {
+        None
+    }
 }
 
 /// Extract currency amount in yuan from text such as "¥28.50", "28.50 元", "28.5".
@@ -656,7 +722,39 @@ pub fn parse_sam_response_on_date(
     let mut cycle_end_date = apply_custom_str_regex(&custom_rules.cycle_end_regex, &plain_text)
         .and_then(|s| extract_cycle_end_date(&s));
 
-    // 4. Structured KV matching for Ruijie SAM standard Chinese/English labels
+    // 4a. Check HQU SAM+ combined "套餐流量 (已用量/总免费量)" -> "国际下行流量:130 GB 830.80 MB /200 GB 0.00 MB"
+    if used.is_none() && total.is_none() {
+        for (k, v) in &pairs {
+            if k.contains("流量") || k.contains("已用量") || v.contains("流量") {
+                if let Some((u_mb, t_mb)) = extract_used_over_total_mb(v) {
+                    used = Some(u_mb);
+                    total = Some(t_mb);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Also scan full plain text for HQU's "国际下行流量: <used> / <total>" or "<used> / <total>" after "已用量/总免费量"
+    if used.is_none() && total.is_none() {
+        let slash_re = Regex::new(
+            r"(?i)(?:国际下行流量|国内流量|下行流量|套餐流量|总免费量\)?)\s*[:：]?\s*((?:\d+(?:\.\d+)?\s*(?:TB|GB|MB|KB|G|M|K|B)\s*)+)/\s*((?:\d+(?:\.\d+)?\s*(?:TB|GB|MB|KB|G|M|K|B)\s*)+)",
+        )
+        .ok();
+        if let Some(caps) = slash_re.and_then(|r| r.captures(&plain_text)) {
+            if let (Some(u_mb), Some(t_mb)) = (
+                extract_flow_mb(&caps[1], None),
+                extract_flow_mb(&caps[2], None),
+            ) {
+                if t_mb > 0.0 {
+                    used = Some(u_mb);
+                    total = Some(t_mb);
+                }
+            }
+        }
+    }
+
+    // 4b. Structured KV matching for Ruijie SAM standard Chinese/English labels
     if rem.is_none() {
         if let Some((k, v)) = find_kv_match(
             &pairs,
@@ -708,7 +806,14 @@ pub fn parse_sam_response_on_date(
                 "Total Flow",
             ],
         ) {
-            total = extract_flow_mb(&v, unit_hint_from_label(&k));
+            if let Some((u_mb, t_mb)) = extract_used_over_total_mb(&v) {
+                if used.is_none() {
+                    used = Some(u_mb);
+                }
+                total = Some(t_mb);
+            } else {
+                total = extract_flow_mb(&v, unit_hint_from_label(&k));
+            }
         }
     }
 
@@ -766,11 +871,16 @@ pub fn parse_sam_response_on_date(
     if package_name.is_none() {
         if let Some((_, v)) = find_kv_match(
             &pairs,
-            &["当前套餐", "计费套餐", "用户套餐", "套餐名称", "套餐", "用户组"],
+            &["当前套餐", "计费套餐", "用户套餐", "套餐名称", "计费策略", "用户组"],
         ) {
-            let trimmed_pkg = v.trim();
-            if !trimmed_pkg.is_empty() && trimmed_pkg.chars().count() <= 40 {
-                package_name = Some(trimmed_pkg.to_string());
+            // Strip inline action links such as "(变更)" / "（变更）"
+            let cleaned_pkg = v
+                .replace("(变更)", "")
+                .replace("（变更）", "")
+                .trim()
+                .to_string();
+            if !cleaned_pkg.is_empty() && cleaned_pkg.chars().count() <= 40 {
+                package_name = Some(cleaned_pkg);
             }
         }
     }
@@ -779,6 +889,7 @@ pub fn parse_sam_response_on_date(
         if let Some((_, v)) = find_kv_match(
             &pairs,
             &[
+                "周期时间范围",
                 "周期到期",
                 "计费周期",
                 "周期结束",
@@ -792,11 +903,19 @@ pub fn parse_sam_response_on_date(
         }
     }
 
+    let explicit_days_remaining = find_kv_match(&pairs, &["套餐剩余天数", "周期剩余天数", "剩余天数"])
+        .and_then(|(_, v)| {
+            Regex::new(r"(\d+)")
+                .ok()
+                .and_then(|re| re.captures(&v))
+                .and_then(|c| c[1].parse::<i64>().ok())
+        });
+
     let account_name = find_kv_match(&pairs, &["用户名", "账号", "学号", "登录名"])
         .map(|(_, v)| v.trim().to_string())
         .filter(|s| !s.is_empty() && s.chars().count() <= 32);
 
-    let online_state = find_kv_match(&pairs, &["在线状态", "账号状态", "用户状态", "当前状态"])
+    let online_state = find_kv_match(&pairs, &["用户状态", "在线状态", "账号状态", "当前状态"])
         .map(|(_, v)| v.trim().to_string())
         .filter(|s| !s.is_empty() && s.chars().count() <= 24);
 
@@ -810,7 +929,7 @@ pub fn parse_sam_response_on_date(
         package_name,
         balance_yuan: balance,
         cycle_end_date,
-        days_remaining: None,
+        days_remaining: explicit_days_remaining,
         daily_budget_mb: None,
         account_name,
         online_state,
@@ -818,6 +937,14 @@ pub fn parse_sam_response_on_date(
         fetched_at: Utc::now(),
     };
     snap.recompute_derived(today);
+    if let Some(d) = explicit_days_remaining {
+        if snap.days_remaining.is_none() {
+            snap.days_remaining = Some(d);
+            if d > 0 {
+                snap.daily_budget_mb = Some(snap.remaining_mb.max(0.0) / d as f64);
+            }
+        }
+    }
     Some(snap)
 }
 
@@ -1092,5 +1219,48 @@ mod tests {
         assert!((snap.total_gb() - 100.0).abs() < 0.01);
         assert_eq!(snap.balance_yuan, Some(28.5));
         assert_eq!(snap.cycle_end_date.as_deref(), Some("2026-10-05"));
+    }
+
+    #[test]
+    fn test_parse_real_hqu_my_package_screenshot() {
+        let html = r#"
+        <html><body>
+          <h2>我的套餐</h2>
+          <div>概览 流量</div>
+          <table>
+            <tr><td>余额</td><td>0.00元</td></tr>
+            <tr><td>消费</td><td>30.00元</td></tr>
+            <tr><td>用户状态</td><td>正常</td></tr>
+            <tr><td>当前套餐</td><td>套餐C (变更)</td></tr>
+            <tr><td>计费策略</td><td>套餐C</td></tr>
+            <tr><td></td><td>0.00—200.00GB内免费;200.00GB以上0.50元/1GB</td></tr>
+            <tr><td>周期时间范围</td><td>2026-11-26 至 2026-12-25</td></tr>
+            <tr><td>套餐剩余天数</td><td>21天</td></tr>
+            <tr><td>待扣款</td><td>0.00元</td></tr>
+            <tr><td>套餐流量<br/>(已用量/总免费量)</td><td>国际下行流量:130 GB 830.80 MB /200 GB 0.00 MB</td></tr>
+          </table>
+        </body></html>
+        "#;
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let snap = parse_sam_response_on_date(
+            html,
+            "http://sam.hqu.edu.cn/selfservice/module/userself/web/package_info.jsf",
+            &CustomParserRules::default(),
+            today,
+        )
+        .expect("should parse exact HQU My Package table");
+
+        // 130 * 1024 + 830.80 = 133950.80 MB (~130.81 GB)
+        assert!((snap.used_mb - 133_950.80).abs() < 0.05);
+        // 200 * 1024 = 204800.00 MB (200.00 GB)
+        assert!((snap.total_mb - 204_800.00).abs() < 0.05);
+        // Remaining = 70849.20 MB (~69.19 GB)
+        assert!((snap.remaining_mb - 70_849.20).abs() < 0.05);
+        assert!((snap.remaining_gb() - 69.1887).abs() < 0.01);
+        assert_eq!(snap.package_name.as_deref(), Some("套餐C"));
+        assert_eq!(snap.balance_yuan, Some(0.0));
+        assert_eq!(snap.cycle_end_date.as_deref(), Some("2026-12-25"));
+        assert_eq!(snap.days_remaining, Some(21));
+        assert_eq!(snap.online_state.as_deref(), Some("正常"));
     }
 }

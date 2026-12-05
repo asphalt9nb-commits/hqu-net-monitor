@@ -245,7 +245,7 @@ export const App: React.FC = () => {
 
       {/* Minimal Footer */}
       <div className="m3-footer">
-        <span>sam.hqu.edu.cn · v0.1.3</span>
+        <span>sam.hqu.edu.cn · v0.1.4</span>
         <button
           className="m3-link-btn"
           onClick={() => void invoke("quit_app")}
