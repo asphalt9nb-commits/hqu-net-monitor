@@ -453,7 +453,13 @@ mod win_impl {
         );
 
         let accent: [u8; 3] = match state.alert_level {
-            AlertLevel::Normal => [34, 197, 94],    // emerald
+            AlertLevel::Normal => {
+                if light_theme {
+                    [22, 119, 255] // #1677ff Petal Blue
+                } else {
+                    [59, 130, 246] // #3b82f6 M3 Dark Blue
+                }
+            }
             AlertLevel::Warning => [245, 158, 11],  // amber
             AlertLevel::Critical => [239, 68, 68],  // red
             AlertLevel::Inactive => [148, 163, 184], // muted slate

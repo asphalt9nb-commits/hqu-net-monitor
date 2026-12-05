@@ -5,14 +5,16 @@ import {
   Activity,
   BarChart3,
   LogIn,
+  Minus,
+  Moon,
   RefreshCw,
   Settings,
-  TrendingUp,
-  X,
+  Sun,
 } from "lucide-react";
 import { OverviewTab } from "./components/OverviewTab";
+import { ScallopBadge } from "./components/ScallopBadge";
 import { SettingsTab } from "./components/SettingsTab";
-import { TrendChart } from "./components/TrendChart";
+import { TrendsTab } from "./components/TrendsTab";
 import { AppConfig, AppStatePayload, DiagnosticResult } from "./types";
 
 type TabId = "overview" | "trends" | "settings";
@@ -54,18 +56,16 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  const effectiveTheme =
-    state?.config.theme === "light"
-      ? "light"
-      : state?.config.theme === "dark"
-      ? "dark"
-      : systemDark
-      ? "dark"
-      : "light";
+  const isDark =
+    state?.config.theme === "dark"
+      ? true
+      : state?.config.theme === "light"
+      ? false
+      : systemDark;
 
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", effectiveTheme);
-  }, [effectiveTheme]);
+    document.body.classList.toggle("theme-dark", isDark);
+  }, [isDark]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -88,6 +88,14 @@ export const App: React.FC = () => {
     setState(updated);
   };
 
+  const handleToggleTheme = () => {
+    if (!state) return;
+    void handleSaveConfig({
+      ...state.config,
+      theme: isDark ? "light" : "dark",
+    });
+  };
+
   const handleSaveCredentials = async (username: string, password: string) => {
     const updated = await invoke<AppStatePayload>("save_credentials", {
       username,
@@ -107,80 +115,108 @@ export const App: React.FC = () => {
 
   if (!state) {
     return (
-      <div className="app-shell">
-        <div className="empty-state" style={{ margin: "auto" }}>
-          <div className="empty-desc">正在加载校园网流量数据...</div>
+      <div className="popover-surface">
+        <div className="bento-card m3-empty" style={{ margin: "auto" }}>
+          <ScallopBadge size={40} />
+          <div className="m3-empty-desc">正在加载校园网流量数据...</div>
         </div>
       </div>
     );
   }
 
-  const dailyBudgetGb =
-    state.snapshot?.dailyBudgetMb != null
-      ? state.snapshot.dailyBudgetMb / 1024
-      : null;
+  const statusMeta = (() => {
+    if (state.alertLevel === "critical") {
+      return { label: "告急", cls: "crit" };
+    }
+    if (state.alertLevel === "warning") {
+      return { label: "偏低", cls: "warn" };
+    }
+    switch (state.status) {
+      case "online":
+        return { label: "在线", cls: "online" };
+      case "demo":
+        return { label: "演示", cls: "demo" };
+      case "sessionExpired":
+        return { label: "需重登", cls: "warn" };
+      case "offlineCached":
+        return { label: "缓存", cls: "" };
+      default:
+        return { label: "未登录", cls: "" };
+    }
+  })();
 
   return (
-    <div className="app-shell">
-      {/* Draggable Fluent Header */}
-      <div className="header" data-tauri-drag-region>
-        <div className="brand" data-tauri-drag-region>
-          <span className={`status-dot ${state.alertLevel}`} />
-          <span className="brand-title" data-tauri-drag-region>
-            华大校园网流量监控
+    <div className="popover-surface">
+      {/* Compact Expressive Header with 8-Petal Scallop Badge */}
+      <div className="m3-header" data-tauri-drag-region>
+        <div className="m3-brand" data-tauri-drag-region>
+          <ScallopBadge size={28} />
+          <span className="m3-brand-title" data-tauri-drag-region>
+            华大流量
+          </span>
+          <span className={`m3-status-pill ${statusMeta.cls}`}>
+            <span className="m3-status-dot" />
+            {statusMeta.label}
           </span>
         </div>
 
-        <div className="header-actions">
+        <div className="m3-header-actions">
           <button
-            className="icon-btn"
-            title="立即刷新"
+            className="m3-icon-btn"
+            title={isDark ? "切换浅色模式" : "切换深色模式"}
+            onClick={handleToggleTheme}
+          >
+            {isDark ? <Sun size={13} /> : <Moon size={13} />}
+          </button>
+          <button
+            className="m3-icon-btn"
+            title="立即刷新流量"
             disabled={refreshing}
             onClick={handleRefresh}
           >
-            <RefreshCw size={14} className={refreshing ? "spin" : ""} />
+            <RefreshCw size={13} className={refreshing ? "spin" : ""} />
           </button>
           <button
-            className="icon-btn"
+            className="m3-icon-btn"
             title="打开 SAM 登录窗"
             onClick={() => handleOpenLogin(false)}
           >
-            <LogIn size={14} />
+            <LogIn size={13} />
           </button>
           <button
-            className="icon-btn"
+            className="m3-icon-btn"
             title="隐藏面板 (Esc)"
             onClick={() => void invoke("hide_main_window")}
           >
-            <X size={15} />
+            <Minus size={14} />
           </button>
         </div>
       </div>
 
-      {/* Segmented Navigation */}
-      <div className="tabs">
+      {/* Full-Pill Segmented Navigation */}
+      <div className="m3-tab-bar">
         <button
-          className={`tab-btn ${tab === "overview" ? "active" : ""}`}
+          className={`m3-tab-btn ${tab === "overview" ? "active" : ""}`}
           onClick={() => setTab("overview")}
         >
           <Activity size={13} /> 概览
         </button>
         <button
-          className={`tab-btn ${tab === "trends" ? "active" : ""}`}
+          className={`m3-tab-btn ${tab === "trends" ? "active" : ""}`}
           onClick={() => setTab("trends")}
         >
           <BarChart3 size={13} /> 趋势
         </button>
         <button
-          className={`tab-btn ${tab === "settings" ? "active" : ""}`}
+          className={`m3-tab-btn ${tab === "settings" ? "active" : ""}`}
           onClick={() => setTab("settings")}
         >
           <Settings size={13} /> 设置
         </button>
       </div>
 
-      {/* Tab Content */}
-      <div className="content">
+      {/* Overflow-Safe Scrollable Bento Viewport */}
+      <div className="m3-viewport">
         {tab === "overview" && (
           <OverviewTab
             state={state}
@@ -194,75 +230,7 @@ export const App: React.FC = () => {
           />
         )}
 
-        {tab === "trends" && (
-          <>
-            <div className="card">
-              <div className="section-title">
-                <TrendingUp size={13} /> 本周期近 7 天用量趋势
-              </div>
-              <TrendChart
-                trend={state.trend}
-                dailyBudgetGb={dailyBudgetGb}
-              />
-            </div>
-
-            <div className="bento-grid">
-              <div className="metric-box">
-                <div className="metric-label">今日已用</div>
-                <div className="metric-val">
-                  {state.trend.todayUsedGb.toFixed(2)}G
-                </div>
-                <div className="metric-hint">本地快照累计</div>
-              </div>
-
-              <div className="metric-box">
-                <div className="metric-label">近 7 天日均</div>
-                <div className="metric-val">
-                  {state.trend.sevenDayAvgGb.toFixed(2)}G
-                </div>
-                <div className="metric-hint">按活跃天数计</div>
-              </div>
-
-              <div className="metric-box">
-                <div className="metric-label">按当前速率</div>
-                <div
-                  className="metric-val"
-                  style={{
-                    color: state.trend.willExceedCycle
-                      ? "var(--warn)"
-                      : "var(--ok)",
-                  }}
-                >
-                  {state.trend.projectedDaysLeft !== null
-                    ? `${Math.min(99, state.trend.projectedDaysLeft).toFixed(0)} 天`
-                    : "--"}
-                </div>
-                <div className="metric-hint">
-                  {state.trend.projectedDaysLeft !== null
-                    ? state.trend.willExceedCycle
-                      ? "可能提前用尽"
-                      : "足以撑到期末"
-                    : "需更多记录"}
-                </div>
-              </div>
-            </div>
-
-            <div className="card">
-              <div className="meta-list">
-                <div className="meta-row">
-                  <span className="meta-key">本周期累计已用</span>
-                  <span className="meta-val">
-                    {state.trend.cycleTotalUsedGb.toFixed(2)} GB
-                  </span>
-                </div>
-                <div className="meta-row">
-                  <span className="meta-key">记录机制</span>
-                  <span className="meta-val">本地离线存储 · 换周期自动重置</span>
-                </div>
-              </div>
-            </div>
-          </>
-        )}
+        {tab === "trends" && <TrendsTab state={state} />}
 
         {tab === "settings" && (
           <SettingsTab
@@ -275,11 +243,11 @@ export const App: React.FC = () => {
         )}
       </div>
 
-      {/* Compact Footer */}
-      <div className="footer">
-        <span>sam.hqu.edu.cn · v0.1.1</span>
+      {/* Minimal Footer */}
+      <div className="m3-footer">
+        <span>sam.hqu.edu.cn · v0.1.2</span>
         <button
-          className="footer-link"
+          className="m3-link-btn"
           onClick={() => void invoke("quit_app")}
         >
           退出程序

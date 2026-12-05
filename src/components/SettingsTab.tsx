@@ -13,8 +13,8 @@ import {
   DiagnosticResult,
   DisplayFormat,
   TaskbarPosition,
-  ThemePreference,
 } from "../types";
+import { M3Switch } from "./M3Switch";
 
 interface Props {
   state: AppStatePayload;
@@ -23,6 +23,19 @@ interface Props {
   onClearCredentials: () => Promise<void>;
   onDiagnose: () => Promise<DiagnosticResult>;
 }
+
+const FORMAT_OPTIONS: { id: DisplayFormat; label: string }[] = [
+  { id: "remainingWithPercent", label: "余 42.3G · 42%" },
+  { id: "usedOverTotal", label: "57.7 / 100G" },
+  { id: "remainingWithSpeed", label: "余量 + 实时网速" },
+  { id: "compactRemaining", label: "极简 42.3G" },
+];
+
+const POSITION_OPTIONS: { id: TaskbarPosition; label: string }[] = [
+  { id: "taskbarRight", label: "托盘左邻" },
+  { id: "taskbarLeft", label: "任务栏左" },
+  { id: "floatingOverlay", label: "顶部悬浮" },
+];
 
 export const SettingsTab: React.FC<Props> = ({
   state,
@@ -38,9 +51,9 @@ export const SettingsTab: React.FC<Props> = ({
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagResult, setDiagResult] = useState<DiagnosticResult | null>(null);
   const [diagError, setDiagError] = useState<string | null>(null);
-  const [showAdvancedRegex, setShowAdvancedRegex] = useState(false);
+  const [showRegex, setShowRegex] = useState(false);
 
-  const patchConfig = (partial: Partial<AppConfig>) => {
+  const patch = (partial: Partial<AppConfig>) => {
     void onSaveConfig({ ...cfg, ...partial });
   };
 
@@ -49,7 +62,7 @@ export const SettingsTab: React.FC<Props> = ({
     try {
       await onSaveCredentials(username, password);
       setPassword("");
-      setCredMsg("已通过 Windows DPAPI 加密保存，下次登录自动预填。");
+      setCredMsg("已通过 Windows DPAPI 本地加密保存。");
     } catch (e) {
       setCredMsg(String(e));
     }
@@ -77,72 +90,59 @@ export const SettingsTab: React.FC<Props> = ({
 
   return (
     <>
-      {/* Taskbar Display Settings */}
-      <div className="card">
-        <div className="section-title">
-          <LayoutPanelTop size={13} /> 任务栏内嵌显示
+      {/* Taskbar Bento Card */}
+      <div className="bento-card">
+        <div className="card-head">
+          <span className="card-title">
+            <LayoutPanelTop size={13} /> 任务栏内嵌显示
+          </span>
+          <M3Switch
+            checked={cfg.showTaskbarWidget}
+            onChange={(v) => patch({ showTaskbarWidget: v })}
+            ariaLabel="显示任务栏内嵌条"
+          />
         </div>
 
-        <div className="form-row">
-          <div>
-            <div className="form-label">显示任务栏内嵌条</div>
-            <div className="form-sub">关闭后仅保留右下角系统托盘图标</div>
-          </div>
-          <label className="switch">
-            <input
-              type="checkbox"
-              checked={cfg.showTaskbarWidget}
-              onChange={(e) =>
-                patchConfig({ showTaskbarWidget: e.target.checked })
-              }
-            />
-            <span className="slider" />
-          </label>
+        <div className="m3-field-sub" style={{ marginBottom: 7 }}>
+          显示文案格式
+        </div>
+        <div className="pill-grid-2" style={{ marginBottom: 10 }}>
+          {FORMAT_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className={`pill-item selectable ${
+                cfg.displayFormat === opt.id ? "selected" : ""
+              }`}
+              onClick={() => patch({ displayFormat: opt.id })}
+            >
+              {opt.label}
+            </button>
+          ))}
         </div>
 
-        <div className="form-row">
-          <span className="form-label">任务栏文字格式</span>
-          <select
-            className="select compact"
-            value={cfg.displayFormat}
-            onChange={(e) =>
-              patchConfig({ displayFormat: e.target.value as DisplayFormat })
-            }
-          >
-            <option value="remainingWithPercent">余 42.3G · 42%</option>
-            <option value="usedOverTotal">57.7 / 100G</option>
-            <option value="remainingWithSpeed">余 42.3G + 实时网速</option>
-            <option value="compactRemaining">极简 42.3G</option>
-          </select>
+        <div className="m3-field-sub" style={{ marginBottom: 7 }}>
+          停靠位置
+        </div>
+        <div className="pill-grid-3" style={{ marginBottom: 10 }}>
+          {POSITION_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className={`pill-item selectable ${
+                cfg.taskbarPosition === opt.id ? "selected" : ""
+              }`}
+              onClick={() => patch({ taskbarPosition: opt.id })}
+            >
+              {opt.label}
+            </button>
+          ))}
         </div>
 
-        <div className="form-row">
-          <span className="form-label">停靠位置</span>
-          <select
-            className="select compact"
-            value={cfg.taskbarPosition}
-            onChange={(e) =>
-              patchConfig({
-                taskbarPosition: e.target.value as TaskbarPosition,
-              })
-            }
-          >
-            <option value="taskbarRight">任务栏右侧（托盘左邻）</option>
-            <option value="taskbarLeft">任务栏左侧</option>
-            <option value="floatingOverlay">任务栏上方悬浮条</option>
-          </select>
-        </div>
-
-        <div className="form-col">
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              fontSize: 12,
-            }}
-          >
-            <span>水平位置微调</span>
-            <span style={{ color: "var(--text-secondary)" }}>
+        <div className="pill-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+          <div style={{ display: "flex", justifyContent: "space-between" }}>
+            <span className="pill-key">水平位置微调</span>
+            <span className="pill-val">
               {cfg.taskbarOffsetX > 0
                 ? `+${cfg.taskbarOffsetX}px`
                 : `${cfg.taskbarOffsetX}px`}
@@ -150,48 +150,37 @@ export const SettingsTab: React.FC<Props> = ({
           </div>
           <input
             type="range"
+            className="m3-range"
             min={-300}
             max={300}
             step={5}
             value={cfg.taskbarOffsetX}
-            onChange={(e) =>
-              patchConfig({ taskbarOffsetX: Number(e.target.value) })
-            }
+            onChange={(e) => patch({ taskbarOffsetX: Number(e.target.value) })}
           />
-        </div>
-
-        <div className="form-row">
-          <span className="form-label">面板主题</span>
-          <select
-            className="select compact"
-            value={cfg.theme}
-            onChange={(e) =>
-              patchConfig({ theme: e.target.value as ThemePreference })
-            }
-          >
-            <option value="system">跟随系统</option>
-            <option value="dark">深色</option>
-            <option value="light">浅色</option>
-          </select>
         </div>
       </div>
 
-      {/* Refresh, Alerts & System */}
-      <div className="card">
-        <div className="section-title">
-          <Bell size={13} /> 刷新、预警与启动
+      {/* Refresh, Alerts & Startup Bento Card */}
+      <div className="bento-card">
+        <div className="card-head">
+          <span className="card-title">
+            <Bell size={13} /> 刷新、预警与自启
+          </span>
         </div>
 
-        <div className="form-row">
-          <span className="form-label">后台刷新间隔（分钟）</span>
+        <div className="m3-field-row">
+          <div>
+            <div className="m3-field-label">后台刷新间隔</div>
+            <div className="m3-field-sub">轻量 Cookie 保活轮询（分钟）</div>
+          </div>
           <input
             type="number"
             min={1}
             max={120}
-            className="input compact"
+            className="m3-input compact"
             value={cfg.refreshIntervalMinutes}
             onChange={(e) =>
-              patchConfig({
+              patch({
                 refreshIntervalMinutes: Math.max(
                   1,
                   Math.min(120, Number(e.target.value) || 5)
@@ -201,193 +190,165 @@ export const SettingsTab: React.FC<Props> = ({
           />
         </div>
 
-        <div className="form-row">
+        <div className="m3-field-row">
           <div>
-            <div className="form-label">流量偏低预警（变黄）</div>
-            <div className="form-sub">低于设定 GB 或百分比触发提醒</div>
+            <div className="m3-field-label">偏低 / 告急预警阈值（GB）</div>
+            <div className="m3-field-sub">低于设定值时任务栏变黄 / 变红</div>
           </div>
-          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          <div style={{ display: "flex", gap: 6 }}>
             <input
               type="number"
               min={0}
               step={1}
-              className="input compact"
-              style={{ width: 56 }}
+              title="偏低预警 GB"
+              className="m3-input compact"
+              style={{ width: 54 }}
               value={cfg.warningGb}
               onChange={(e) =>
-                patchConfig({ warningGb: Math.max(0, Number(e.target.value) || 0) })
+                patch({ warningGb: Math.max(0, Number(e.target.value) || 0) })
               }
             />
-            <span className="form-sub">GB</span>
-          </div>
-        </div>
-
-        <div className="form-row">
-          <div>
-            <div className="form-label">流量告急预警（变红）</div>
-            <div className="form-sub">低于设定 GB 时强提醒</div>
-          </div>
-          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
             <input
               type="number"
               min={0}
               step={0.5}
-              className="input compact"
-              style={{ width: 56 }}
+              title="告急预警 GB"
+              className="m3-input compact"
+              style={{ width: 54 }}
               value={cfg.criticalGb}
               onChange={(e) =>
-                patchConfig({
-                  criticalGb: Math.max(0, Number(e.target.value) || 0),
-                })
+                patch({ criticalGb: Math.max(0, Number(e.target.value) || 0) })
               }
             />
-            <span className="form-sub">GB</span>
           </div>
         </div>
 
-        <div className="form-row">
-          <span className="form-label">低流量 Windows 系统通知</span>
-          <label className="switch">
-            <input
-              type="checkbox"
-              checked={cfg.enableLowTrafficNotifications}
-              onChange={(e) =>
-                patchConfig({
-                  enableLowTrafficNotifications: e.target.checked,
-                })
-              }
-            />
-            <span className="slider" />
-          </label>
+        <div className="m3-field-row">
+          <span className="m3-field-label">低流量 Windows 通知</span>
+          <M3Switch
+            checked={cfg.enableLowTrafficNotifications}
+            onChange={(v) => patch({ enableLowTrafficNotifications: v })}
+            ariaLabel="低流量通知"
+          />
         </div>
 
-        <div className="form-row">
-          <span className="form-label">会话过期系统通知</span>
-          <label className="switch">
-            <input
-              type="checkbox"
-              checked={cfg.enableSessionExpiredNotifications}
-              onChange={(e) =>
-                patchConfig({
-                  enableSessionExpiredNotifications: e.target.checked,
-                })
-              }
-            />
-            <span className="slider" />
-          </label>
+        <div className="m3-field-row">
+          <span className="m3-field-label">会话过期提醒</span>
+          <M3Switch
+            checked={cfg.enableSessionExpiredNotifications}
+            onChange={(v) => patch({ enableSessionExpiredNotifications: v })}
+            ariaLabel="会话过期提醒"
+          />
         </div>
 
-        <div className="form-row">
+        <div className="m3-field-row">
           <div>
-            <div className="form-label">开机自动启动</div>
-            <div className="form-sub">写入当前用户注册表启动项</div>
+            <div className="m3-field-label">开机自动启动</div>
+            <div className="m3-field-sub">写入当前用户注册表启动项</div>
           </div>
-          <label className="switch">
-            <input
-              type="checkbox"
-              checked={cfg.autoStart}
-              onChange={(e) => patchConfig({ autoStart: e.target.checked })}
-            />
-            <span className="slider" />
-          </label>
+          <M3Switch
+            checked={cfg.autoStart}
+            onChange={(v) => patch({ autoStart: v })}
+            ariaLabel="开机自动启动"
+          />
         </div>
       </div>
 
-      {/* DPAPI Credential Autofill */}
-      <div className="card">
-        <div className="section-title">
-          <KeyRound size={13} /> 学号密码加密预填（可选）
+      {/* DPAPI Credential Autofill Bento Card */}
+      <div className="bento-card">
+        <div className="card-head">
+          <span className="card-title">
+            <KeyRound size={13} /> 学号密码本地加密预填
+          </span>
+          {state.hasSavedCredentials && (
+            <span className="card-badge">已加密</span>
+          )}
         </div>
-        <div className="form-sub" style={{ marginBottom: 8 }}>
-          使用 Windows DPAPI 本地加密保存，仅在打开登录窗时自动填入账号密码并聚焦到验证码框（验证码由你手动输入）。
+        <div className="m3-field-sub" style={{ marginBottom: 8 }}>
+          通过 Windows DPAPI 仅在本机加密，打开登录窗时自动填入并聚焦验证码框（验证码由你手动输入）。
         </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+        <div className="pill-stack">
           <input
-            className="input"
+            className="m3-input"
             placeholder="学号 / 校园网账号"
             value={username}
             onChange={(e) => setUsername(e.target.value)}
           />
           <input
-            className="input"
+            className="m3-input"
             type="password"
             placeholder={
               state.hasSavedCredentials
-                ? "已加密保存（留空不变，输入新密码可更新）"
+                ? "已加密保存（输入新密码可更新）"
                 : "校园网自助服务密码"
             }
             value={password}
             onChange={(e) => setPassword(e.target.value)}
           />
-          <div className="btn-row">
-            <button className="btn primary" onClick={handleSaveCreds}>
+          <div className="m3-btn-row" style={{ marginTop: 2 }}>
+            <button className="m3-btn primary" onClick={handleSaveCreds}>
               加密保存
             </button>
             {state.hasSavedCredentials && (
-              <button className="btn danger" onClick={handleClearCreds}>
+              <button className="m3-btn danger" onClick={handleClearCreds}>
                 <Trash2 size={13} /> 清除
               </button>
             )}
           </div>
-          {credMsg && <div className="form-sub">{credMsg}</div>}
+          {credMsg && <div className="m3-field-sub">{credMsg}</div>}
         </div>
       </div>
 
-      {/* SAM Portal Calibration & Diagnostics */}
-      <div className="card">
-        <div className="section-title">
-          <Stethoscope size={13} /> SAM 页面校准与诊断
+      {/* SAM Calibration & Diagnostics Bento Card */}
+      <div className="bento-card">
+        <div className="card-head">
+          <span className="card-title">
+            <Stethoscope size={13} /> SAM 页面校准与诊断
+          </span>
         </div>
 
-        <div className="form-col">
-          <span className="form-label">自助服务入口地址</span>
+        <div className="pill-stack">
           <input
-            className="input"
+            className="m3-input"
+            placeholder="入口地址，如 http://sam.hqu.edu.cn"
             value={cfg.portalUrl}
-            onChange={(e) => patchConfig({ portalUrl: e.target.value })}
+            onChange={(e) => patch({ portalUrl: e.target.value })}
           />
-        </div>
-
-        <div className="form-col">
-          <span className="form-label">流量查询页地址（登录后自动记录）</span>
           <input
-            className="input"
-            placeholder="留空则自动探测框架与流量子页"
+            className="m3-input"
+            placeholder="目标流量页 URL（登录后自动记录）"
             value={cfg.flowPageUrl ?? ""}
             onChange={(e) =>
-              patchConfig({
-                flowPageUrl: e.target.value.trim() || null,
-              })
+              patch({ flowPageUrl: e.target.value.trim() || null })
             }
           />
-        </div>
-
-        <div className="btn-row" style={{ marginTop: 8 }}>
-          <button
-            className="btn"
-            disabled={diagLoading}
-            onClick={handleDiagnose}
-          >
-            <Stethoscope size={13} />
-            {diagLoading ? "正在诊断..." : "诊断当前页面"}
-          </button>
-          <button
-            className="btn"
-            onClick={() => patchConfig({ demoMode: !cfg.demoMode })}
-          >
-            <Sparkles size={13} />
-            {cfg.demoMode ? "关闭演示" : "演示模式"}
-          </button>
+          <div className="m3-btn-row" style={{ marginTop: 2 }}>
+            <button
+              className="m3-btn soft"
+              disabled={diagLoading}
+              onClick={handleDiagnose}
+            >
+              <Stethoscope size={13} />
+              {diagLoading ? "正在诊断..." : "诊断当前页面"}
+            </button>
+            <button
+              className="m3-btn"
+              onClick={() => patch({ demoMode: !cfg.demoMode })}
+            >
+              <Sparkles size={13} />
+              {cfg.demoMode ? "关闭演示" : "演示模式"}
+            </button>
+          </div>
         </div>
 
         {diagError && (
-          <div className="diag-box" style={{ color: "var(--warn)" }}>
+          <div className="m3-diag-box" style={{ color: "var(--warn-text)" }}>
             {diagError}
           </div>
         )}
 
         {diagResult && (
-          <div className="diag-box">
+          <div className="m3-diag-box">
             <div>
               <strong>页面：</strong>
               {diagResult.url}
@@ -397,20 +358,13 @@ export const SettingsTab: React.FC<Props> = ({
             ))}
             {diagResult.candidateLinks.length > 0 && (
               <div style={{ marginTop: 6 }}>
-                <strong>点击下方候选子页设为流量页：</strong>
-                <div
-                  style={{
-                    display: "flex",
-                    flexWrap: "wrap",
-                    gap: 4,
-                    marginTop: 4,
-                  }}
-                >
+                <strong>点击候选子页设为流量页：</strong>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4 }}>
                   {diagResult.candidateLinks.slice(0, 8).map(([label, url]) => (
                     <button
                       key={url}
-                      className="btn sm"
-                      onClick={() => patchConfig({ flowPageUrl: url })}
+                      className="m3-btn sm soft"
+                      onClick={() => patch({ flowPageUrl: url })}
                     >
                       {label}
                     </button>
@@ -424,23 +378,21 @@ export const SettingsTab: React.FC<Props> = ({
           </div>
         )}
 
-        <div style={{ marginTop: 10 }}>
+        <div style={{ marginTop: 8 }}>
           <button
-            className="footer-link"
-            onClick={() => setShowAdvancedRegex((v) => !v)}
+            className="m3-link-btn"
+            onClick={() => setShowRegex((v) => !v)}
           >
-            {showAdvancedRegex
-              ? "▲ 收起自定义正则规则"
-              : "▼ 展开自定义正则校准（高级）"}
+            {showRegex ? "▲ 收起高级正则校准" : "▼ 展开高级正则校准"}
           </button>
-          {showAdvancedRegex && (
-            <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6 }}>
+          {showRegex && (
+            <div className="pill-stack" style={{ marginTop: 6 }}>
               <input
-                className="input"
+                className="m3-input"
                 placeholder="剩余流量正则，如 剩余流量[:：]?\\s*([\\d.]+)\\s*([GMK]B?)"
                 value={cfg.customRules.remainingRegex ?? ""}
                 onChange={(e) =>
-                  patchConfig({
+                  patch({
                     customRules: {
                       ...cfg.customRules,
                       remainingRegex: e.target.value.trim() || null,
@@ -449,11 +401,11 @@ export const SettingsTab: React.FC<Props> = ({
                 }
               />
               <input
-                className="input"
+                className="m3-input"
                 placeholder="已用流量正则（可选）"
                 value={cfg.customRules.usedRegex ?? ""}
                 onChange={(e) =>
-                  patchConfig({
+                  patch({
                     customRules: {
                       ...cfg.customRules,
                       usedRegex: e.target.value.trim() || null,
@@ -462,11 +414,11 @@ export const SettingsTab: React.FC<Props> = ({
                 }
               />
               <input
-                className="input"
+                className="m3-input"
                 placeholder="总流量正则（可选）"
                 value={cfg.customRules.totalRegex ?? ""}
                 onChange={(e) =>
-                  patchConfig({
+                  patch({
                     customRules: {
                       ...cfg.customRules,
                       totalRegex: e.target.value.trim() || null,
@@ -475,11 +427,11 @@ export const SettingsTab: React.FC<Props> = ({
                 }
               />
               <input
-                className="input"
+                className="m3-input"
                 placeholder="周期到期日正则（可选）"
                 value={cfg.customRules.cycleEndRegex ?? ""}
                 onChange={(e) =>
-                  patchConfig({
+                  patch({
                     customRules: {
                       ...cfg.customRules,
                       cycleEndRegex: e.target.value.trim() || null,

@@ -8,13 +8,13 @@ pub fn render_tray_icon_rgba(progress: Option<f64>, level: AlertLevel) -> (Vec<u
     let mut buf = vec![0u8; (size * size * 4) as usize];
 
     let accent: [u8; 3] = match level {
-        AlertLevel::Normal => [34, 197, 94],    // emerald-500
+        AlertLevel::Normal => [22, 119, 255],   // #1677ff Petal Blue
         AlertLevel::Warning => [245, 158, 11],  // amber-500
         AlertLevel::Critical => [239, 68, 68],  // red-500
         AlertLevel::Inactive => [148, 163, 184], // slate-400
     };
 
-    let bg: [u8; 3] = [24, 28, 36];
+    let bg: [u8; 3] = [27, 33, 48];
     let track: [u8; 3] = [60, 68, 82];
 
     let cx = (size as f32 - 1.0) / 2.0;
@@ -91,9 +91,9 @@ mod tests {
         assert_eq!(rgba.len(), 32 * 32 * 4);
         // Corner pixel should be transparent
         assert_eq!(rgba[3], 0);
-        // Center pixel should be opaque green accent
+        // Center pixel should be opaque Petal Blue accent
         let center_idx = ((16 * 32 + 16) * 4) as usize;
         assert_eq!(rgba[center_idx + 3], 255);
-        assert_eq!(rgba[center_idx + 1], 197);
+        assert_eq!(rgba[center_idx + 2], 255);
     }
 }

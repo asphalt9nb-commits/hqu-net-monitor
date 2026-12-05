@@ -10,6 +10,8 @@ import {
   WifiOff,
 } from "lucide-react";
 import { AppStatePayload } from "../types";
+import { ScallopBadge } from "./ScallopBadge";
+import { SineProgress } from "./SineProgress";
 
 interface Props {
   state: AppStatePayload;
@@ -23,8 +25,7 @@ function fmtGb(mb: number): string {
 
 function fmtTime(iso: string): string {
   try {
-    const d = new Date(iso);
-    return d.toLocaleTimeString("zh-CN", {
+    return new Date(iso).toLocaleTimeString("zh-CN", {
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
@@ -41,45 +42,27 @@ export const OverviewTab: React.FC<Props> = ({
 }) => {
   const { snapshot, status, alertLevel, lastError } = state;
 
-  const statusMeta = (() => {
-    switch (status) {
-      case "online":
-        return { label: "已连接校园网", cls: "online" };
-      case "demo":
-        return { label: "演示预览", cls: "demo" };
-      case "sessionExpired":
-        return { label: "会话已过期", cls: "warn" };
-      case "offlineCached":
-        return { label: "离线缓存", cls: "" };
-      default:
-        return { label: "未登录", cls: "" };
-    }
-  })();
-
   if (!snapshot) {
     return (
-      <div className="card empty-state">
-        <div className="empty-icon">
-          <LogIn size={22} />
-        </div>
-        <div className="empty-title">登录华大校园网自助服务</div>
-        <div className="empty-desc">
-          点击下方按钮打开 <code>sam.hqu.edu.cn</code>，输入验证码完成登录后，
-          窗口将自动关闭并在后台轻量保活，任务栏实时显示剩余流量。
+      <div className="bento-card m3-empty">
+        <ScallopBadge size={52} />
+        <div className="m3-empty-title">连接华大校园网自助服务</div>
+        <div className="m3-empty-desc">
+          打开 <code>sam.hqu.edu.cn</code> 并手动输入验证码登录后，窗口会自动关闭并在后台轻量保活，任务栏实时显示剩余流量。
         </div>
         {lastError && (
-          <div className="banner warn" style={{ width: "100%", textAlign: "left" }}>
-            <span className="banner-text">
+          <div className="m3-banner warn" style={{ width: "100%", textAlign: "left" }}>
+            <span className="m3-banner-text">
               <AlertTriangle size={14} style={{ flexShrink: 0 }} />
               {lastError}
             </span>
           </div>
         )}
-        <div className="btn-row" style={{ width: "100%", marginTop: 4 }}>
-          <button className="btn primary" onClick={() => onOpenLogin(false)}>
+        <div className="m3-btn-row" style={{ width: "100%", marginTop: 4 }}>
+          <button className="m3-btn primary" onClick={() => onOpenLogin(false)}>
             <LogIn size={14} /> 打开 SAM 登录
           </button>
-          <button className="btn" onClick={onToggleDemo}>
+          <button className="m3-btn soft" onClick={onToggleDemo}>
             <Sparkles size={14} /> 演示效果
           </button>
         </div>
@@ -89,63 +72,76 @@ export const OverviewTab: React.FC<Props> = ({
 
   const dailyBudgetGb =
     snapshot.dailyBudgetMb !== null ? snapshot.dailyBudgetMb / 1024 : null;
+  const progress =
+    snapshot.totalMb > 0
+      ? Math.max(0, Math.min(1, snapshot.remainingPercent / 100))
+      : 0;
+  const waveActive = status === "online" || status === "demo";
 
   return (
     <>
       {status === "sessionExpired" && (
-        <div className="banner warn">
-          <div className="banner-text">
+        <div className="m3-banner warn">
+          <span className="m3-banner-text">
             <AlertTriangle size={14} style={{ flexShrink: 0 }} />
-            <span>会话已过期，当前显示上次缓存数据</span>
-          </div>
-          <button className="btn sm primary" onClick={() => onOpenLogin(false)}>
+            会话已过期，显示上次缓存数据
+          </span>
+          <button className="m3-btn sm primary" onClick={() => onOpenLogin(false)}>
             重新登录
           </button>
         </div>
       )}
 
       {status === "offlineCached" && (
-        <div className="banner info">
-          <div className="banner-text">
+        <div className="m3-banner info">
+          <span className="m3-banner-text">
             <WifiOff size={14} style={{ flexShrink: 0 }} />
-            <span>未连接校园网，重连后将自动同步</span>
-          </div>
+            未连接校园网，重连后自动恢复同步
+          </span>
         </div>
       )}
 
       {status === "demo" && (
-        <div className="banner info">
-          <div className="banner-text">
+        <div className="m3-banner info">
+          <span className="m3-banner-text">
             <Sparkles size={14} style={{ flexShrink: 0 }} />
-            <span>当前为演示数据（任务栏已同步预览）</span>
-          </div>
-          <button className="btn sm" onClick={onToggleDemo}>
+            演示模式 · 任务栏已同步预览
+          </span>
+          <button className="m3-btn sm" onClick={onToggleDemo}>
             退出演示
           </button>
         </div>
       )}
 
       {lastError && status === "online" && (
-        <div className="banner warn">
-          <div className="banner-text">
+        <div className="m3-banner warn">
+          <span className="m3-banner-text">
             <AlertTriangle size={14} style={{ flexShrink: 0 }} />
-            <span>{lastError}</span>
-          </div>
+            {lastError}
+          </span>
         </div>
       )}
 
-      {/* Hero Remaining Traffic Card */}
-      <div className="card hero-card">
-        <div className="hero-top">
-          <span className="hero-label">当前剩余流量</span>
-          <span className={`status-pill ${statusMeta.cls}`}>
-            {statusMeta.label}
+      {/* Hero Remaining Traffic Bento Card with 60fps Flowing Sine-Wave Progress */}
+      <div className="bento-card">
+        <div className="card-head">
+          <span className="card-title">当前剩余流量</span>
+          <span
+            className={`card-badge ${
+              alertLevel === "warning"
+                ? "warn"
+                : alertLevel === "critical"
+                ? "crit"
+                : ""
+            }`}
+          >
+            {snapshot.packageName || "校园网套餐"}
           </span>
         </div>
 
-        <div className="hero-value-row">
+        <div className="hero-row">
           <div>
-            <span className="hero-number">{fmtGb(snapshot.remainingMb)}</span>
+            <span className="hero-metric">{fmtGb(snapshot.remainingMb)}</span>
             <span className="hero-unit">GB</span>
           </div>
           <span className={`hero-pct ${alertLevel}`}>
@@ -155,95 +151,86 @@ export const OverviewTab: React.FC<Props> = ({
           </span>
         </div>
 
-        <div className="progress-track">
-          <div
-            className={`progress-fill ${alertLevel}`}
-            style={{
-              width: `${
-                snapshot.totalMb > 0
-                  ? Math.max(2, Math.min(100, snapshot.remainingPercent))
-                  : 0
-              }%`,
-            }}
-          />
-        </div>
+        <SineProgress
+          progress={progress}
+          active={waveActive}
+          alertLevel={alertLevel}
+          height={16}
+        />
 
         <div className="hero-sub">
           <span>已用 {fmtGb(snapshot.usedMb)} GB</span>
           <span>
             {snapshot.totalMb > 0
-              ? `套餐总量 ${fmtGb(snapshot.totalMb)} GB`
+              ? `总额 ${fmtGb(snapshot.totalMb)} GB`
               : "总量未识别"}
           </span>
         </div>
       </div>
 
-      {/* 3-Metric Bento Strip */}
-      <div className="bento-grid">
-        <div className="metric-box">
-          <div className="metric-label">
+      {/* 3-Tile Soft Bento Metric Row */}
+      <div className="bento-trio">
+        <div className="bento-tile">
+          <span className="tile-label">
             <Gauge size={12} /> 日均可用
-          </div>
-          <div className="metric-val">
+          </span>
+          <span className="tile-val">
             {dailyBudgetGb !== null ? `${dailyBudgetGb.toFixed(2)}G` : "--"}
-          </div>
-          <div className="metric-hint">按剩余天数均分</div>
+          </span>
+          <span className="tile-hint">按剩余天数</span>
         </div>
 
-        <div className="metric-box">
-          <div className="metric-label">
+        <div className="bento-tile">
+          <span className="tile-label">
             <Calendar size={12} /> 周期剩余
-          </div>
-          <div className="metric-val">
+          </span>
+          <span className="tile-val">
             {snapshot.daysRemaining !== null
               ? `${snapshot.daysRemaining} 天`
               : "--"}
-          </div>
-          <div className="metric-hint">
-            {snapshot.cycleEndDate ? `至 ${snapshot.cycleEndDate}` : "未识别到期日"}
-          </div>
+          </span>
+          <span className="tile-hint">
+            {snapshot.cycleEndDate ? snapshot.cycleEndDate : "未识别到期日"}
+          </span>
         </div>
 
-        <div className="metric-box">
-          <div className="metric-label">
+        <div className="bento-tile">
+          <span className="tile-label">
             <Wallet size={12} /> 账户余额
-          </div>
-          <div className="metric-val">
+          </span>
+          <span className="tile-val">
             {snapshot.balanceYuan !== null
               ? `¥${snapshot.balanceYuan.toFixed(2)}`
               : "--"}
-          </div>
-          <div className="metric-hint">校园网余额</div>
+          </span>
+          <span className="tile-hint">校园网余额</span>
         </div>
       </div>
 
-      {/* Package & Sync Details */}
-      <div className="card">
-        <div className="meta-list">
-          <div className="meta-row">
-            <span className="meta-key">当前套餐</span>
-            <span className="meta-val">{snapshot.packageName || "未识别"}</span>
-          </div>
-          <div className="meta-row">
-            <span className="meta-key">任务栏实时文案</span>
-            <span className="meta-val">
+      {/* Nested Soft Pill Details */}
+      <div className="bento-card">
+        <div className="pill-stack">
+          <div className="pill-item">
+            <span className="pill-key">任务栏显示</span>
+            <span className="pill-val">
               {state.taskbarText}
-              {state.taskbarSubtext ? ` (${state.taskbarSubtext})` : ""}
+              {state.taskbarSubtext ? ` · ${state.taskbarSubtext}` : ""}
             </span>
           </div>
-          <div className="meta-row">
-            <span className="meta-key">上次同步时间</span>
-            <span className="meta-val">{fmtTime(snapshot.fetchedAt)}</span>
+          <div className="pill-item">
+            <span className="pill-key">上次同步</span>
+            <span className="pill-val">{fmtTime(snapshot.fetchedAt)}</span>
           </div>
         </div>
       </div>
 
-      <div className="btn-row">
-        <button className="btn" onClick={() => onOpenLogin(true)}>
-          <ExternalLink size={13} /> 打开 SAM 自助服务
+      {/* Action Pills */}
+      <div className="m3-btn-row">
+        <button className="m3-btn" onClick={() => onOpenLogin(true)}>
+          <ExternalLink size={13} /> 自助服务页
         </button>
-        <button className="btn" onClick={() => onOpenLogin(false)}>
-          <LogIn size={13} /> 切换 / 重新登录
+        <button className="m3-btn primary" onClick={() => onOpenLogin(false)}>
+          <LogIn size={13} /> 切换 / 重登
         </button>
       </div>
     </>
