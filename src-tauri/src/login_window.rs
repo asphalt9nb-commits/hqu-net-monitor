@@ -19,9 +19,10 @@ pub struct CapturedFramePayload {
 /// 1. Pre-fills DPAPI-saved username/password inside top or same-origin iframe login forms
 ///    and focuses the CAPTCHA box for manual human entry (never reads/solves CAPTCHAs).
 /// 2. After login succeeds and lands on HQU SAM+'s icon home screen, automatically clicks
-///    "我的套餐" once so the user does not need an extra click.
-/// 3. Passively captures the real inner iframe URL, rendered text, and traffic XHR/fetch
-///    responses (same-origin) and delivers them cleanly to Rust via `on_document_title_changed`.
+///    "我的套餐" (icon + tile container) so the user does not need an extra click.
+/// 3. Passively captures the real inner iframe / modal URL, compact table rows / text,
+///    and traffic XHR/fetch responses — strictly capped under 2400 chars so Chromium/WebView2's
+///    4096-char `document.title` limit NEVER truncates the JSON payload!
 fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: bool) -> String {
     let (user_json, pass_json) = match creds {
         Some(c) => (
@@ -40,9 +41,10 @@ fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: boo
   const autoClickMyPkg = {auto_click};
   const CAPTURE_PREFIX = "{capture_prefix}";
 
-  let clickedMyPkg = false;
   let lastSentSig = "";
   let emitSeq = 0;
+  let clickAttempts = 0;
+  let lastClickAt = 0;
 
   function setInputValue(el, val) {{
     if (!el || !val) return;
@@ -73,17 +75,83 @@ fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: boo
     return out;
   }}
 
+  // Chromium / WebView2 truncates document.title at 4096 chars.
+  // Keep every emitted payload strictly compact (<= 2200 chars body) so JSON is NEVER truncated!
   function emitCapture(kind, url, body) {{
     if (!url || !body) return;
-    const trimmed = String(body).slice(0, 14000);
+    const trimmed = String(body).slice(0, 2200);
     const sig = kind + "|" + url + "|" + trimmed.length + "|" + trimmed.slice(0, 120);
     if (sig === lastSentSig) return;
     lastSentSig = sig;
     emitSeq++;
     try {{
-      const payload = JSON.stringify({{ kind, url, body: trimmed, seq: emitSeq }});
+      let payload = JSON.stringify({{ kind, url: String(url).slice(0, 500), body: trimmed, seq: emitSeq }});
+      if (payload.length > 3600) {{
+        payload = JSON.stringify({{ kind, url: String(url).slice(0, 400), body: trimmed.slice(0, 1200), seq: emitSeq }});
+      }}
       document.title = CAPTURE_PREFIX + payload;
     }} catch (_e) {{}}
+  }}
+
+  function compactHtmlOrJson(raw) {{
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    if (s.startsWith('{{') || s.startsWith('[')) {{
+      return s.slice(0, 2200);
+    }}
+    // Extract clean table rows / text lines from HTML response without bloated attributes
+    try {{
+      const tmp = document.createElement('div');
+      tmp.innerHTML = s;
+      const lines = extractCompactFromRoot(tmp);
+      if (lines) return lines;
+    }} catch (_e) {{}}
+    return s.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 2200);
+  }}
+
+  function extractCompactFromRoot(root) {{
+    const lines = [];
+    const seen = new Set();
+    const pushLine = (line) => {{
+      const clean = line.replace(/\s+/g, ' ').trim();
+      if (!clean || clean.length < 2 || clean.length > 220) return;
+      if (seen.has(clean)) return;
+      seen.add(clean);
+      lines.push(clean);
+    }};
+
+    const rows = root.querySelectorAll('tr');
+    for (const tr of rows) {{
+      // Skip outer wrapper rows that contain nested tables
+      if (tr.querySelector('table')) continue;
+      const cells = Array.from(tr.querySelectorAll('th, td'))
+        .map((c) => (c.innerText || c.textContent || '').replace(/\s+/g, ' ').trim())
+        .filter((t) => t.length > 0);
+      if (cells.length >= 2 && cells.length <= 4) {{
+        pushLine(cells[0].replace(/[:：]\s*$/, '') + ': ' + cells.slice(1).join(' '));
+      }} else if (cells.length === 1) {{
+        pushLine(cells[0]);
+      }}
+    }}
+
+    const tableJoined = lines.join('\n');
+    if (
+      lines.length > 0 &&
+      /国际下行流量|总免费量|周期时间范围|套餐剩余天数|剩余流量|已用流量/.test(tableJoined)
+    ) {{
+      return tableJoined.slice(0, 2200);
+    }}
+
+    const txtLines = (root.innerText || root.textContent || '')
+      .split(/\r?\n/)
+      .map((l) => l.replace(/\s+/g, ' ').trim())
+      .filter((l) => l.length > 0);
+    // If the page is long, slice starting near "我的套餐" / "余额" so the modal table always fits in 2200 chars
+    const anchorIdx = txtLines.findIndex(
+      (l) => l === '我的套餐' || l === '概览' || l.includes('周期时间范围') || l.includes('套餐流量')
+    );
+    const sliced = anchorIdx > 0 ? txtLines.slice(Math.max(0, anchorIdx - 2)) : txtLines;
+    return sliced.join('\n').slice(0, 2200);
   }}
 
   function hookNetwork(win) {{
@@ -92,13 +160,13 @@ fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: boo
       win.__hquNetHooked = true;
 
       const isInteresting = (text, url) => {{
-        if (!text || text.length < 15 || text.length > 200000) return false;
+        if (!text || text.length < 15 || text.length > 300000) return false;
         const lower = (url || "").toLowerCase();
         if (/\.(css|js|png|jpg|jpeg|gif|ico|woff|svg)(\?|$)/.test(lower)) return false;
-        return /剩余流量|已用流量|套餐流量|可用流量|计费周期|当前套餐|remainFlow|usedFlow|totalFlow|surplusFlow|packageName|flow/i.test(text);
+        if (lower.includes('entry.jsp') || text.includes('about:config')) return false;
+        return /国际下行流量|总免费量|周期时间范围|套餐剩余天数|剩余流量|已用流量|remainFlow|usedFlow|totalFlow|surplusFlow/i.test(text);
       }};
 
-      // Hook XMLHttpRequest
       const origOpen = win.XMLHttpRequest.prototype.open;
       const origSend = win.XMLHttpRequest.prototype.send;
       win.XMLHttpRequest.prototype.open = function(method, url) {{
@@ -111,14 +179,13 @@ fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: boo
             const respUrl = this.responseURL || (new URL(this.__hquUrl || "", win.location.href)).href;
             const txt = typeof this.responseText === 'string' ? this.responseText : '';
             if (isInteresting(txt, respUrl)) {{
-              emitCapture('xhr', respUrl, txt);
+              emitCapture('xhr', respUrl, compactHtmlOrJson(txt));
             }}
           }} catch (_e) {{}}
         }});
         return origSend.apply(this, arguments);
       }};
 
-      // Hook fetch
       if (typeof win.fetch === 'function') {{
         const origFetch = win.fetch.bind(win);
         win.fetch = function(input, init) {{
@@ -128,7 +195,7 @@ fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: boo
               const respUrl = resp.url || (typeof input === 'string' ? new URL(input, win.location.href).href : win.location.href);
               clone.text().then((txt) => {{
                 if (isInteresting(txt, respUrl)) {{
-                  emitCapture('xhr', respUrl, txt);
+                  emitCapture('xhr', respUrl, compactHtmlOrJson(txt));
                 }}
               }}).catch(() => {{}});
             }} catch (_e) {{}}
@@ -175,19 +242,30 @@ fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: boo
     return true;
   }}
 
-  let clickAttempts = 0;
-  let lastClickAt = 0;
-
   function hasPackageData(docs) {{
     for (const doc of docs) {{
       try {{
         const t = doc.body ? (doc.body.innerText || '') : '';
-        if (t.includes('周期时间范围') || t.includes('总免费量') || t.includes('国际下行流量') || t.includes('套餐剩余天数') || t.includes('剩余流量')) {{
+        if (
+          t.includes('周期时间范围') ||
+          t.includes('总免费量') ||
+          t.includes('国际下行流量') ||
+          t.includes('套餐剩余天数') ||
+          t.includes('剩余流量')
+        ) {{
           return true;
         }}
       }} catch (_e) {{}}
     }}
     return false;
+  }}
+
+  function fireClick(el) {{
+    try {{
+      el.dispatchEvent(new MouseEvent('mousedown', {{ bubbles: true, cancelable: true }}));
+      el.dispatchEvent(new MouseEvent('mouseup', {{ bubbles: true, cancelable: true }}));
+      el.click();
+    }} catch (_e) {{}}
   }}
 
   function tryClickMyPackage(docs) {{
@@ -209,14 +287,13 @@ fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: boo
           candidates.add(el);
           if (el.parentElement) {{
             candidates.add(el.parentElement);
-            // Also click sibling icon/img/a/div inside the same menu tile (e.g. blue circle above label)
             const siblings = el.parentElement.querySelectorAll('a, img, button, [onclick], div, span, i');
             for (const sib of siblings) {{
               if (sib !== el) candidates.add(sib);
             }}
           }}
           for (const target of candidates) {{
-            try {{ target.click(); }} catch (_e) {{}}
+            fireClick(target);
           }}
           return;
         }}
@@ -235,10 +312,9 @@ fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: boo
 
     if (hasLoginForm) return;
 
-    // Auto-click "我的套餐" once we land on index_self.jsf home menu
     tryClickMyPackage(docs);
 
-    // CRITICAL: Inspect DEEPEST iframes FIRST (e.g. "我的套餐" modal iframe sits inside index_self.jsf!)
+    // Inspect DEEPEST iframes FIRST (e.g. "我的套餐" modal iframe sits inside index_self.jsf)
     const ordered = docs.slice().reverse();
     for (const doc of ordered) {{
       try {{
@@ -247,7 +323,10 @@ fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: boo
         const bodyText = doc.body ? (doc.body.innerText || '').trim() : '';
         if (!bodyText || bodyText.length < 10) continue;
 
-        const isOuterShell = bodyText.includes('shandiantu') && !bodyText.includes('套餐流量');
+        const isNoiseShell =
+          href.includes('entry.jsp') ||
+          bodyText.includes('about:config') ||
+          (bodyText.includes('shandiantu') && !bodyText.includes('套餐流量'));
         const isHomeMenu =
           (href.includes('index_self') || (bodyText.includes('流量加油包') && bodyText.includes('修改密码'))) &&
           !bodyText.includes('周期时间范围') &&
@@ -255,7 +334,7 @@ fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: boo
           !bodyText.includes('国际下行流量') &&
           !bodyText.includes('剩余流量');
 
-        if (!force && (isOuterShell || isHomeMenu)) continue;
+        if (!force && (isNoiseShell || isHomeMenu)) continue;
 
         const hasStrongPackageSignals =
           bodyText.includes('周期时间范围') ||
@@ -265,22 +344,15 @@ fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: boo
           bodyText.includes('剩余流量') ||
           bodyText.includes('已用流量');
 
+        if (force && isNoiseShell) continue;
+
         if (force || hasStrongPackageSignals) {{
           if (force) lastSentSig = "";
-          // Prefer clean table HTML when present so Rust parses exact table cells (e.g. HQU My Package)
-          const tables = doc.querySelectorAll('table');
-          let payloadBody = bodyText;
-          if (tables.length > 0) {{
-            let tableHtml = '';
-            for (const tb of tables) {{
-              tableHtml += tb.outerHTML + '\n';
-            }}
-            if (tableHtml.length > 20 && tableHtml.length <= 13000) {{
-              payloadBody = tableHtml;
-            }}
+          const compactBody = extractCompactFromRoot(doc.body);
+          if (compactBody) {{
+            emitCapture('dom', href, compactBody);
+            return;
           }}
-          emitCapture('dom', href, payloadBody);
-          return;
         }}
       }} catch (_e) {{}}
     }}
@@ -290,7 +362,7 @@ fn build_sam_helper_script(creds: Option<&SavedCredentials>, auto_click_pkg: boo
     scanFrames(true);
   }};
 
-  setInterval(() => scanFrames(false), 900);
+  setInterval(() => scanFrames(false), 750);
   window.addEventListener('load', () => setTimeout(() => scanFrames(false), 300));
 }})();
 "#,
@@ -310,10 +382,6 @@ pub fn format_cookies_header(cookies: &[tauri::webview::Cookie<'_>]) -> String {
 }
 
 /// Open (or focus) the embedded WebView2 manual login window for `sam.hqu.edu.cn`.
-///
-/// Uses a background thread to create the WebView2 controller safely on Windows without STA deadlock,
-/// a dedicated `data_directory` with `--proxy-bypass-list`, and `on_document_title_changed` to receive
-/// same-origin inner-iframe URLs, rendered DOM text, and XHR traffic payloads cleanly.
 pub fn open_sam_login_window<FPage, FCap>(
     app: &AppHandle,
     portal_url: &str,
@@ -410,22 +478,21 @@ where
                     });
                 }
             })
-            .on_document_title_changed(move |_window, title| {
+            .on_document_title_changed(move |window, title| {
                 let Some(json_str) = title.strip_prefix(CAPTURE_PREFIX) else {
                     return;
                 };
                 let Ok(cap) = serde_json::from_str::<CapturedFramePayload>(json_str) else {
                     return;
                 };
+                let _ = window.set_title("已捕获「我的套餐」数据，正在同步...");
                 let ah = app_for_title.clone();
                 let cb = on_captured.clone();
                 tauri::async_runtime::spawn(async move {
                     let Some(win) = ah.get_webview_window(LOGIN_WINDOW_LABEL) else {
                         return;
                     };
-                    let cookie_url = Url::parse(&cap.url)
-                        .ok()
-                        .or_else(|| win.url().ok());
+                    let cookie_url = Url::parse(&cap.url).ok().or_else(|| win.url().ok());
                     let cookie_header = cookie_url
                         .and_then(|u| win.cookies_for_url(u).ok())
                         .map(|list| format_cookies_header(&list))

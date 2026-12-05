@@ -1263,4 +1263,35 @@ mod tests {
         assert_eq!(snap.days_remaining, Some(21));
         assert_eq!(snap.online_state.as_deref(), Some("正常"));
     }
+
+    #[test]
+    fn test_parse_compact_hqu_captured_lines() {
+        let compact = "\
+余额: 0.00元
+消费: 30.00元
+用户状态: 正常
+当前套餐: 套餐C (变更)
+计费策略: 套餐C
+0.00—200.00GB内免费;200.00GB以上0.50元/1GB
+周期时间范围: 2026-11-26 至 2026-12-25
+套餐剩余天数: 21天
+待扣款: 0.00元
+套餐流量 (已用量/总免费量): 国际下行流量:130 GB 830.80 MB /200 GB 0.00 MB";
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let snap = parse_sam_response_on_date(
+            compact,
+            "http://sam.hqu.edu.cn/selfservice/module/userself/web/package_info.jsf",
+            &CustomParserRules::default(),
+            today,
+        )
+        .expect("should parse compact HQU captured lines");
+
+        assert!((snap.remaining_gb() - 69.1887).abs() < 0.01);
+        assert!((snap.used_gb() - 130.8113).abs() < 0.01);
+        assert!((snap.total_gb() - 200.0).abs() < 0.01);
+        assert_eq!(snap.package_name.as_deref(), Some("套餐C"));
+        assert_eq!(snap.balance_yuan, Some(0.0));
+        assert_eq!(snap.cycle_end_date.as_deref(), Some("2026-12-25"));
+        assert_eq!(snap.days_remaining, Some(21));
+    }
 }

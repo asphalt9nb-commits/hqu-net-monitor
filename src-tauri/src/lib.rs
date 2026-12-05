@@ -46,6 +46,15 @@ impl AppController {
         let storage = Storage::new(app_data_dir);
         let mut config = storage.load_config();
         config.auto_start = autostart::is_autostart_enabled();
+        if config
+            .flow_page_url
+            .as_deref()
+            .map(|u| u.contains("entry.jsp"))
+            .unwrap_or(false)
+        {
+            config.flow_page_url = None;
+            let _ = storage.save_config(&config);
+        }
 
         let cached_snap = storage.load_cached_snapshot();
         let history = storage.load_history();
