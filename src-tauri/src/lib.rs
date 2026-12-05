@@ -316,7 +316,7 @@ impl AppController {
         login_window::open_sam_login_window(
             app,
             &portal_url,
-            creds.as_ref(),
+            creds,
             !browse_only,
             |app_handle, loaded_url, cookie_header, auto_close| {
                 if cookie_header.trim().is_empty() {
@@ -338,6 +338,7 @@ impl AppController {
                         controller.apply_fresh_snapshot(&app_handle, snap, resolved_url);
                         if auto_close {
                             login_window::close_sam_login_window(&app_handle);
+                            tray::show_popup_near(&app_handle, None);
                         }
                     }
                 });
@@ -360,7 +361,7 @@ async fn refresh_now(
 }
 
 #[tauri::command]
-fn open_login_window(
+async fn open_login_window(
     app: AppHandle,
     controller: State<'_, Arc<AppController>>,
     browse_only: bool,

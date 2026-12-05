@@ -135,7 +135,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            portal_url: "http://sam.hqu.edu.cn/selfservice/".to_string(),
+            portal_url: "http://sam.hqu.edu.cn".to_string(),
             flow_page_url: None,
             refresh_interval_minutes: 5,
             display_format: DisplayFormat::RemainingWithPercent,

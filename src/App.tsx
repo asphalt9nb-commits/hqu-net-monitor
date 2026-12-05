@@ -277,7 +277,7 @@ export const App: React.FC = () => {
 
       {/* Compact Footer */}
       <div className="footer">
-        <span>sam.hqu.edu.cn · v0.1.0</span>
+        <span>sam.hqu.edu.cn · v0.1.1</span>
         <button
           className="footer-link"
           onClick={() => void invoke("quit_app")}

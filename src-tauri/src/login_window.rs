@@ -1,6 +1,7 @@
 use crate::dpapi::SavedCredentials;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use std::time::Duration;
 use tauri::webview::PageLoadEvent;
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
 
 pub const LOGIN_WINDOW_LABEL: &str = "sam-login";
@@ -91,18 +92,27 @@ pub fn format_cookies_header(cookies: &[tauri::webview::Cookie<'_>]) -> String {
 }
 
 /// Open (or focus) the embedded WebView2 manual login window for `sam.hqu.edu.cn`.
-/// When `auto_close_on_success` is true, the window closes automatically once login succeeds
-/// and cookies are handed off to the lightweight Rust HTTP client.
+///
+/// IMPORTANT on Windows:
+/// 1. `WebviewWindowBuilder::build()` MUST run off the main UI thread (not inside a sync command),
+///    otherwise WebView2 COM initialization deadlocks and leaves the window blank white.
+/// 2. Using a dedicated `data_directory` allows passing `--proxy-bypass-list` safely without
+///    conflicting with the `main` window's WebView2 environment (avoids `ERROR_INVALID_STATE`).
 pub fn open_sam_login_window<F>(
     app: &AppHandle,
     portal_url: &str,
-    creds: Option<&SavedCredentials>,
+    creds: Option<SavedCredentials>,
     auto_close_on_success: bool,
     on_page_loaded: F,
 ) -> Result<(), String>
 where
     F: Fn(AppHandle, String, String, bool) + Send + Sync + 'static,
 {
+    // Hide the always-on-top dashboard popup so it does not cover the login window
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.hide();
+    }
+
     if let Some(existing) = app.get_webview_window(LOGIN_WINDOW_LABEL) {
         let _ = existing.show();
         let _ = existing.unminimize();
@@ -113,37 +123,82 @@ where
     let parsed_url = Url::parse(portal_url)
         .map_err(|e| format!("自助服务网址格式无效 ({}): {}", portal_url, e))?;
 
-    let init_script = build_autofill_script(creds);
-    let app_handle = app.clone();
-    let title = if auto_close_on_success {
-        "登录华大校园网自助服务 — 请输入验证码"
-    } else {
-        "华大校园网自助服务 (sam.hqu.edu.cn)"
-    };
+    let init_script = build_autofill_script(creds.as_ref());
+    let app_for_thread = app.clone();
+    let on_page_loaded = std::sync::Arc::new(on_page_loaded);
+    let webview_data_dir = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("hqu-net-monitor"))
+        .join("sam-webview");
+    let _ = std::fs::create_dir_all(&webview_data_dir);
 
-    WebviewWindowBuilder::new(app, LOGIN_WINDOW_LABEL, WebviewUrl::External(parsed_url))
-        .title(title)
-        .inner_size(860.0, 640.0)
+    std::thread::spawn(move || {
+        let app_for_cb = app_for_thread.clone();
+        let initial_title = format!("正在加载 {} ...", parsed_url);
+        let ready_title = if auto_close_on_success {
+            "登录华大校园网自助服务 — 请手动输入验证码"
+        } else {
+            "华大校园网自助服务 (sam.hqu.edu.cn)"
+        };
+
+        let mut builder = WebviewWindowBuilder::new(
+            &app_for_thread,
+            LOGIN_WINDOW_LABEL,
+            WebviewUrl::External(parsed_url),
+        )
+        .title(&initial_title)
+        .inner_size(920.0, 660.0)
         .center()
         .resizable(true)
-        .initialization_script(&init_script)
-        .on_page_load(move |window, payload| {
-            if matches!(payload.event(), PageLoadEvent::Finished) {
-                let loaded_url = payload.url().clone();
-                let cookie_header = window
-                    .cookies_for_url(loaded_url.clone())
-                    .map(|list| format_cookies_header(&list))
-                    .unwrap_or_default();
-                on_page_loaded(
-                    app_handle.clone(),
-                    loaded_url.to_string(),
-                    cookie_header,
-                    auto_close_on_success,
-                );
-            }
-        })
-        .build()
-        .map_err(|e| format!("打开登录窗口失败: {}", e))?;
+        .data_directory(webview_data_dir)
+        .initialization_script(&init_script);
+
+        // Bypass local HTTP proxy tools (e.g. Clash/v2rayN) for HQU campus intranet hosts
+        #[cfg(target_os = "windows")]
+        {
+            builder = builder.additional_browser_args(
+                "--proxy-bypass-list=sam.hqu.edu.cn;*.hqu.edu.cn;<local>",
+            );
+        }
+
+        let ready_title_owned = ready_title.to_string();
+        let build_res = builder
+            .on_page_load(move |window, payload| match payload.event() {
+                PageLoadEvent::Started => {
+                    let _ = window.set_title(&format!("正在加载 {} ...", payload.url()));
+                }
+                PageLoadEvent::Finished => {
+                    let loaded_url = payload.url().clone();
+                    let _ = window.set_title(&ready_title_owned);
+
+                    // Extract cookies asynchronously after a brief settle delay so we never block WebView2 STA
+                    let ah = app_for_cb.clone();
+                    let cb = on_page_loaded.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        let Some(win) = ah.get_webview_window(LOGIN_WINDOW_LABEL) else {
+                            return;
+                        };
+                        let cookie_header = win
+                            .cookies_for_url(loaded_url.clone())
+                            .map(|list| format_cookies_header(&list))
+                            .unwrap_or_default();
+                        cb(
+                            ah,
+                            loaded_url.to_string(),
+                            cookie_header,
+                            auto_close_on_success,
+                        );
+                    });
+                }
+            })
+            .build();
+
+        if let Ok(win) = build_res {
+            let _ = win.set_focus();
+        }
+    });
 
     Ok(())
 }

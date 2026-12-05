@@ -58,6 +58,7 @@ pub struct SamHttpClient {
 impl SamHttpClient {
     pub fn new() -> Result<Self, reqwest::Error> {
         let client = Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(12))
             .redirect(Policy::limited(5))
